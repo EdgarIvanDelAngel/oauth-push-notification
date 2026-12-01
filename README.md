@@ -1,45 +1,65 @@
-# Aplicación 04 — Objetos Perdidos y Encontrados (`lost_found_oauth_fcm_app`)
+# Aplicación 04 — Lost & Found
 
-Aplicación móvil desarrollada con Flutter, `flutter_bloc`, `go_router`, `sqflite`, `google_sign_in`, `supabase_flutter` y `firebase_messaging`.
+Aplicación móvil Flutter para la gestión de objetos perdidos y encontrados. Paquete Android: `com.edgar.lostfound`.
 
-## Funcionalidades implementadas
+## Funcionalidades y alcance validado
 
-- **Autenticación y perfiles:**
-  - Integración completa de **Google OAuth 2.0** (`google_sign_in` + `Supabase.auth.signInWithIdToken`) con restauración de sesión.
-  - Modo de perfiles locales claramente identificado cuando no se inyectan credenciales OAuth en tiempo de compilación, respetando todas las reglas de propiedad (solo el autor edita, elimina o resuelve sus publicaciones).
-- **Publicaciones e historial personal:**
-  - Creación y edición de objetos perdidos y encontrados con copia persistente de fotografías (cámara o galería) en almacenamiento local.
-  - Estados `pending`, `recovered` y `delivered` con marca temporal `resolved_at`.
-  - Las publicaciones resueltas dejan de aparecer en el listado de pendientes y en nuevas coincidencias, conservándose en la pestaña **Historial**.
-- **Búsqueda y filtros combinados:**
-  - Búsqueda textual combinable con tipo (`Perdido` / `Encontrado`), categoría, ubicación y rango de fechas (`desde` / `hasta`).
-- **Motor de posibles coincidencias:**
-  - Comparación automática entre publicaciones opuestas pendientes evaluando categoría, similitud descriptiva, ubicación y cercanía temporal, presentadas como sugerencias por verificar y deduplicadas por par `(lost_id, found_id)`.
-- **Chat privado 1:1 y notificaciones FCM:**
-  - Conversaciones vinculadas a cada publicación restringidas exclusivamente a sus dos participantes.
-  - Integración desacoplada de **Firebase Cloud Messaging (FCM)** (`onBackgroundMessage`, `onMessage`, `onMessageOpenedApp`, `getInitialMessage` y registro de tokens) con navegación directa a `/publication/:id` o `/chat/:threadId`.
+- **Autenticación:** Google OAuth 2.0 con Supabase Auth, recuperación de sesión, cierre de sesión y cambio de cuenta.
+- **Publicaciones:** creación, consulta, edición, filtros, historial, cambio de estado y eliminación lógica mediante tombstones.
+- **Coincidencias:** sugerencias entre publicaciones pendientes de tipo opuesto.
+- **Persistencia y sincronización:** SQLite v3 con estrategia Offline-First, `sync_outbox`, reintentos, idempotencia, control de revisiones y reconciliación con Supabase.
+- **Fotografías:** cámara y galería, validación JPEG/PNG/WEBP por contenido binario, límite de 5 MB, Storage privado y caché offline.
+- **FCM:** registro y desactivación de dispositivos/tokens. La recepción de push se procesa en el cliente, pero este repositorio no incluye un servicio backend emisor.
+- **Chat y avisos:** la interfaz y persistencia local están implementadas en SQLite. Los mensajes y eventos de negocio no se sincronizan entre dispositivos; no se debe presentar el chat como mensajería remota.
 
-## Parámetros de configuración externa (`--dart-define` y archivos de plataforma)
+## Arquitectura y servicios
 
-No se almacenan credenciales ni secretos en el repositorio. Para conectar servicios remotos reales:
+- Flutter, Dart, BLoC y GoRouter.
+- SQLite local (schemaVersion 3).
+- Supabase Auth, Postgres, RLS, RPC y Storage.
+- Firebase Cloud Messaging para registro de dispositivos y procesamiento de mensajes entrantes.
 
-1. **Google OAuth 2.0 + Supabase:**
-   - Habilitar proveedor Google en Supabase Auth.
-   - Pasar en ejecución/compilación:
-     ```powershell
-     flutter run `
-       --dart-define=SUPABASE_URL=https://<PROYECTO>.supabase.co `
-       --dart-define=SUPABASE_ANON_KEY=<ANON_KEY> `
-       --dart-define=GOOGLE_WEB_CLIENT_ID=<WEB_CLIENT_ID>.apps.googleusercontent.com `
-       --dart-define=GOOGLE_IOS_CLIENT_ID=<IOS_CLIENT_ID>.apps.googleusercontent.com
-     ```
-   - Registrar la huella `SHA-1` / `SHA-256` del keystore Android en Google Cloud Console para el paquete `com.example.lost_found_oauth_fcm_app`.
+Las migraciones SQL están en `supabase/migrations/` (001–006). El bucket `publication-photos` es privado.
 
-2. **Firebase Cloud Messaging (FCM):**
-   - Colocar `google-services.json` en `android/app/` (y `GoogleService-Info.plist` en `ios/Runner/`) o inyectar:
-     ```powershell
-     --dart-define=FIREBASE_API_KEY=<API_KEY> `
-     --dart-define=FIREBASE_APP_ID=<APP_ID> `
-     --dart-define=FIREBASE_MESSAGING_SENDER_ID=<SENDER_ID> `
-     --dart-define=FIREBASE_PROJECT_ID=<PROJECT_ID>
-     ```
+## Configuración local
+
+No subir credenciales, tokens, archivos OAuth locales ni archivos de configuración Firebase privados.
+
+1. Copiar/crear `config/oauth.local.json` a partir de `config/oauth.example.json`.
+2. Completar localmente los valores requeridos por el entorno de Supabase y Google OAuth.
+3. Colocar el archivo `google-services.json` correspondiente en `android/app/`.
+4. Instalar dependencias y ejecutar:
+
+```powershell
+flutter pub get
+flutter run --dart-define-from-file=config/oauth.local.json
+```
+
+Para generar el APK de depuración:
+
+```powershell
+flutter build apk --debug --dart-define-from-file=config/oauth.local.json
+```
+
+No se incluyen en Git `config/oauth.local.json`, `google-services.json`, claves privadas, keystores, APKs ni carpetas de compilación.
+
+## Validación documentada
+
+La auditoría integral del 1 de diciembre de 2026 registra:
+
+- `flutter analyze`: sin problemas reportados.
+- `flutter test`: 61/61 pruebas automatizadas aprobadas en la última ejecución documentada.
+- Compilación e instalación de APK debug en un Xiaomi POCO M7 Pro 5G.
+- Pruebas físicas de OAuth con dos cuentas, publicaciones, fotos, recuperación offline y aislamiento de datos.
+
+La mensajería remota entre dos teléfonos, la emisión backend de push FCM, el conflicto simultáneo entre dos dispositivos y la prueba directa con JWT forjado no se consideran demostrados por esa auditoría.
+
+## Documentación
+
+- [Auditoría integral final](APP_04_AUDITORIA_INTEGRAL_FINAL.md)
+- [Configuración local OAuth](APP_04_CONFIGURACION_LOCAL_OAUTH.md)
+- Informes de cierre de fases y plan de implementación: archivos `APP_04_*.md` disponibles en el proyecto.
+
+## Estado de entrega
+
+**Lista para entrega con observaciones**, según la auditoría integral final. El alcance validado para demostración en un solo teléfono incluye autenticación, publicaciones, fotografías, persistencia offline y sincronización remota de publicaciones. Chat y avisos permanecen locales.
