@@ -1,4 +1,4 @@
-package com.example.lost_found_oauth_fcm_app
+package com.edgar.lostfound
 
 import io.flutter.embedding.android.FlutterActivity
 

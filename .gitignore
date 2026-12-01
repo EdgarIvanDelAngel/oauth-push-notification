@@ -5,6 +5,8 @@
 google-services.json
 GoogleService-Info.plist
 service-account*.json
+config/*.local.json
+config/oauth.local.json
 .env
 .env.*
 *.env

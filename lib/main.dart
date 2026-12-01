@@ -6,6 +6,7 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:go_router/go_router.dart';
 import 'package:google_sign_in/google_sign_in.dart';
@@ -15,6 +16,7 @@ import 'package:uuid/uuid.dart';
 
 import 'lost_found_domain.dart';
 import 'lost_found_store.dart';
+import 'publication_sync.dart';
 
 const supabaseUrl = String.fromEnvironment('SUPABASE_URL');
 const supabaseAnonKey = String.fromEnvironment('SUPABASE_ANON_KEY');
@@ -31,7 +33,104 @@ final rootMessengerKey = GlobalKey<ScaffoldMessengerState>();
 bool supabaseReady = false;
 bool firebaseReady = false;
 String? fcmDeviceToken;
-String? pendingDeepRoute;
+
+enum AuthLifecycleType { signedIn, signedOut }
+
+final class AuthLifecycleEvent {
+  const AuthLifecycleEvent({required this.type, this.user});
+  final AuthLifecycleType type;
+  final UserProfile? user;
+}
+
+abstract interface class AuthSessionGateway {
+  bool get isConfigured;
+  UserProfile? get currentUser;
+  Stream<AuthLifecycleEvent> get onAuthStateChange;
+  Future<UserProfile> signInWithGoogle();
+  Future<void> signOut();
+}
+
+final class SupabaseAuthSessionGateway implements AuthSessionGateway {
+  const SupabaseAuthSessionGateway();
+
+  @override
+  bool get isConfigured => supabaseReady && googleWebClientId.isNotEmpty;
+
+  @override
+  UserProfile? get currentUser {
+    if (!supabaseReady) return null;
+    final supaUser = Supabase.instance.client.auth.currentUser;
+    return supaUser == null ? null : _mapSupabaseUser(supaUser);
+  }
+
+  @override
+  Stream<AuthLifecycleEvent> get onAuthStateChange {
+    if (!supabaseReady) return const Stream<AuthLifecycleEvent>.empty();
+    return Supabase.instance.client.auth.onAuthStateChange.map((authState) {
+      final sessionUser = authState.session?.user;
+      if (authState.event == AuthChangeEvent.signedOut || sessionUser == null) {
+        return const AuthLifecycleEvent(type: AuthLifecycleType.signedOut);
+      }
+      return AuthLifecycleEvent(
+        type: AuthLifecycleType.signedIn,
+        user: _mapSupabaseUser(sessionUser),
+      );
+    });
+  }
+
+  @override
+  Future<UserProfile> signInWithGoogle() async {
+    final account = await GoogleSignIn.instance.authenticate();
+    final idToken = account.authentication.idToken;
+    if (idToken == null || idToken.isEmpty) {
+      throw const GoogleSignInException(
+        code: GoogleSignInExceptionCode.unknownError,
+        description: 'Google no devolvió un ID token válido.',
+      );
+    }
+    final authRes = await Supabase.instance.client.auth.signInWithIdToken(
+      provider: OAuthProvider.google,
+      idToken: idToken,
+    );
+    final user = authRes.user;
+    if (user == null) {
+      throw StateError('No se obtuvo sesión de usuario en Supabase.');
+    }
+    return UserProfile(
+      id: user.id,
+      name: account.displayName ?? user.email ?? 'Usuario Google',
+      email: account.email,
+      photoUrl: account.photoUrl,
+      authSource: 'google_oauth',
+      createdAt: DateTime.now(),
+    );
+  }
+
+  @override
+  Future<void> signOut() async {
+    try {
+      await GoogleSignIn.instance.signOut();
+    } catch (_) {}
+    if (supabaseReady) {
+      try {
+        await Supabase.instance.client.auth.signOut();
+      } catch (_) {}
+    }
+  }
+
+  static UserProfile _mapSupabaseUser(User supaUser) {
+    final meta = supaUser.userMetadata ?? const {};
+    return UserProfile(
+      id: supaUser.id,
+      name: (meta['full_name'] ?? meta['name'] ?? supaUser.email ?? 'Usuario')
+          .toString(),
+      email: supaUser.email ?? '',
+      photoUrl: meta['avatar_url']?.toString(),
+      authSource: 'google_oauth',
+      createdAt: DateTime.now(),
+    );
+  }
+}
 
 /// Restringe perfiles locales de desarrollo únicamente a builds no-release
 /// cuando Google OAuth/Supabase no están configurados.
@@ -78,26 +177,174 @@ String? routeFromUri(Uri? uri) {
   return null;
 }
 
-Future<void> _setupFcmAfterStartup(LostFoundBloc bloc) async {
-  try {
-    FirebaseMessaging.instance.onRegistered.listen((token) async {
-      fcmDeviceToken = token;
-      final uid = bloc.state.currentUser?.id;
-      if (uid != null && token.isNotEmpty) {
-        await bloc.store.saveFcmToken(uid, token);
-      }
-      bloc.add(const RefreshUserActivity());
-    });
-    await FirebaseMessaging.instance.requestPermission();
-    await FirebaseMessaging.instance.register();
+abstract interface class FcmDeviceRegistryGateway {
+  bool get canSync;
+  Future<void> registerDevice({
+    required String token,
+    required String platform,
+    String? previousToken,
+  });
+  Future<void> deactivateDevice({required String token});
+}
 
+final class SupabaseFcmDeviceRegistryGateway
+    implements FcmDeviceRegistryGateway {
+  const SupabaseFcmDeviceRegistryGateway();
+
+  @override
+  bool get canSync =>
+      supabaseReady && Supabase.instance.client.auth.currentSession != null;
+
+  @override
+  Future<void> registerDevice({
+    required String token,
+    required String platform,
+    String? previousToken,
+  }) async {
+    if (!canSync || token.isEmpty) return;
+    final params = <String, dynamic>{
+      'p_fcm_token': token,
+      'p_platform': platform,
+      if (previousToken != null &&
+          previousToken.isNotEmpty &&
+          previousToken != token)
+        'p_previous_fcm_token': previousToken,
+    };
+    await Supabase.instance.client.rpc('register_fcm_device', params: params);
+  }
+
+  @override
+  Future<void> deactivateDevice({required String token}) async {
+    if (!canSync || token.isEmpty) return;
+    await Supabase.instance.client
+        .from('user_fcm_devices')
+        .update({'is_active': false})
+        .eq('fcm_token', token);
+  }
+}
+
+String currentDevicePlatform() {
+  if (kIsWeb) return 'web';
+  if (Platform.isAndroid) return 'android';
+  if (Platform.isIOS) return 'ios';
+  return 'unknown';
+}
+
+bool isRemoteSyncEligibleUser(UserProfile? user) =>
+    user != null &&
+    user.authSource == 'google_oauth' &&
+    !user.id.startsWith('dev-');
+
+abstract interface class FcmTokenGateway {
+  Future<AuthorizationStatus> requestPermission();
+  Future<String?> getToken();
+  Stream<String> get onTokenRefresh;
+}
+
+class FirebaseFcmTokenGateway implements FcmTokenGateway {
+  @override
+  Future<AuthorizationStatus> requestPermission() async {
+    final settings = await FirebaseMessaging.instance.requestPermission();
+    return settings.authorizationStatus;
+  }
+
+  @override
+  Future<String?> getToken() {
+    // En firebase_messaging 17.1.0, register()/onRegistered devuelven el FID
+    // (Firebase Installation ID). El token de registro FCM se obtiene con getToken().
+    // ignore: deprecated_member_use
+    return FirebaseMessaging.instance.getToken();
+  }
+
+  @override
+  // En firebase_messaging 17.1.0, onTokenRefresh escucha FirebaseMessagingService.onNewToken.
+  Stream<String> get onTokenRefresh =>
+      // ignore: deprecated_member_use
+      FirebaseMessaging.instance.onTokenRefresh;
+}
+
+Future<void> _handleFcmToken(
+  LostFoundBloc bloc,
+  String? token, {
+  required String source,
+}) async {
+  if (token == null || token.isEmpty) {
+    debugPrint('[FCM] Token FCM no disponible ($source).');
+    return;
+  }
+  final previousMemoryToken = fcmDeviceToken;
+  fcmDeviceToken = token;
+  debugPrint(
+    '[FCM] Token FCM actualizado ($source, longitud=${token.length}).',
+  );
+  final currentUser = bloc.state.currentUser;
+  String? previousToken = previousMemoryToken;
+  if (currentUser != null && !bloc.isClosed) {
+    try {
+      previousToken ??= await bloc.store.getFcmToken(currentUser.id);
+      await bloc.store.saveFcmToken(currentUser.id, token);
+    } catch (e, st) {
+      debugPrint('[FCM] Error al guardar token FCM en SQLite: $e\n$st');
+    }
+  }
+  if (!bloc.isClosed) {
+    bloc.add(
+      SyncFcmDeviceRequested(
+        token: token,
+        previousToken: previousToken != token ? previousToken : null,
+      ),
+    );
+    bloc.add(const RefreshUserActivity());
+  }
+}
+
+Future<StreamSubscription<String>?> setupFcmTokenRegistration(
+  LostFoundBloc bloc, {
+  FcmTokenGateway? gateway,
+}) async {
+  final fcmGateway = gateway ?? FirebaseFcmTokenGateway();
+
+  try {
+    final status = await fcmGateway.requestPermission();
+    debugPrint('[FCM] Estado de permiso de notificaciones: ${status.name}.');
+  } catch (e, st) {
+    debugPrint('[FCM] Error al solicitar permisos de notificaciones: $e\n$st');
+  }
+
+  final subscription = fcmGateway.onTokenRefresh.listen(
+    (token) {
+      unawaited(_handleFcmToken(bloc, token, source: 'onTokenRefresh'));
+    },
+    onError: (Object e, StackTrace st) {
+      debugPrint('[FCM] Error en stream onTokenRefresh: $e\n$st');
+    },
+  );
+
+  try {
+    final token = await fcmGateway.getToken();
+    await _handleFcmToken(bloc, token, source: 'getToken');
+  } catch (e, st) {
+    debugPrint('[FCM] Error al obtener token FCM con getToken(): $e\n$st');
+  }
+
+  return subscription;
+}
+
+Future<void> _setupFcmAfterStartup(LostFoundBloc bloc) async {
+  await setupFcmTokenRegistration(bloc);
+
+  try {
     final initialMsg = await FirebaseMessaging.instance.getInitialMessage();
     final initialRoute = routeFromRemoteMessage(initialMsg);
-    if (initialRoute != null) {
-      pendingDeepRoute ??= initialRoute;
-      LostFoundApp.router.push(initialRoute);
+    if (initialRoute != null && !bloc.isClosed) {
+      bloc.add(NotificationRouteQueued(initialRoute));
     }
-    FirebaseMessaging.onMessage.listen((message) {
+  } catch (e, st) {
+    debugPrint('[FCM] Error en getInitialMessage(): $e\n$st');
+  }
+
+  FirebaseMessaging.onMessage.listen(
+    (message) {
       final title = message.notification?.title ?? 'Aviso FCM';
       final body = message.notification?.body ?? '';
       final target = routeFromRemoteMessage(message);
@@ -108,33 +355,60 @@ Future<void> _setupFcmAfterStartup(LostFoundBloc bloc) async {
               ? null
               : SnackBarAction(
                   label: 'Abrir',
-                  onPressed: () => LostFoundApp.router.push(target),
+                  onPressed: () {
+                    if (!bloc.isClosed) {
+                      bloc.add(NotificationRouteQueued(target));
+                    }
+                  },
                 ),
         ),
       );
-    });
-    FirebaseMessaging.onMessageOpenedApp.listen((message) {
+    },
+    onError: (Object e, StackTrace st) {
+      debugPrint('[FCM] Error en stream onMessage: $e\n$st');
+    },
+  );
+
+  FirebaseMessaging.onMessageOpenedApp.listen(
+    (message) {
       final target = routeFromRemoteMessage(message);
-      if (target != null) {
-        LostFoundApp.router.push(target);
+      if (target != null && !bloc.isClosed) {
+        bloc.add(NotificationRouteQueued(target));
       }
-    });
-  } catch (_) {
-    // Error no bloqueante en registro/permisos FCM; conserva firebaseReady si Core inició.
-  }
+    },
+    onError: (Object e, StackTrace st) {
+      debugPrint('[FCM] Error en stream onMessageOpenedApp: $e\n$st');
+    },
+  );
 }
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   if (supabaseUrl.isNotEmpty && supabaseAnonKey.isNotEmpty) {
-    try {
-      await Supabase.initialize(
-        url: supabaseUrl,
-        publishableKey: supabaseAnonKey,
-      );
-      supabaseReady = true;
-    } catch (_) {}
+    final parsedSupabaseUri = Uri.tryParse(supabaseUrl);
+    final hasValidSupabaseUrl =
+        parsedSupabaseUri != null &&
+        parsedSupabaseUri.scheme == 'https' &&
+        parsedSupabaseUri.host.isNotEmpty;
+    if (!hasValidSupabaseUrl) {
+      debugPrint('[OAuth] SUPABASE_URL no tiene formato HTTPS válido.');
+    } else {
+      try {
+        await Supabase.initialize(
+          url: supabaseUrl,
+          publishableKey: supabaseAnonKey,
+        );
+        supabaseReady = true;
+        debugPrint('[OAuth] Supabase inicializado correctamente.');
+      } catch (e) {
+        debugPrint('[OAuth] Error al inicializar Supabase (${e.runtimeType}).');
+      }
+    }
+  } else {
+    debugPrint(
+      '[OAuth] Supabase omitido: faltan SUPABASE_URL o SUPABASE_ANON_KEY.',
+    );
   }
 
   if (googleWebClientId.isNotEmpty || googleIosClientId.isNotEmpty) {
@@ -143,7 +417,16 @@ Future<void> main() async {
         serverClientId: googleWebClientId.isEmpty ? null : googleWebClientId,
         clientId: googleIosClientId.isEmpty ? null : googleIosClientId,
       );
-    } catch (_) {}
+      debugPrint(
+        '[OAuth] GoogleSignIn inicializado (webClientId=${googleWebClientId.isNotEmpty}).',
+      );
+    } catch (e) {
+      debugPrint(
+        '[OAuth] Error al inicializar GoogleSignIn (${e.runtimeType}).',
+      );
+    }
+  } else {
+    debugPrint('[OAuth] GoogleSignIn omitido: falta GOOGLE_WEB_CLIENT_ID.');
   }
 
   try {
@@ -164,17 +447,23 @@ Future<void> main() async {
     }
     firebaseReady = true;
     FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
-  } catch (_) {
+  } catch (e, st) {
     firebaseReady = false;
+    debugPrint('[FCM] Error al inicializar Firebase Core/Messaging: $e\n$st');
   }
 
+  String? initialDeepRoute;
   final links = AppLinks();
   try {
     final initialLink = await links.getInitialLink();
-    pendingDeepRoute ??= routeFromUri(initialLink);
+    initialDeepRoute = routeFromUri(initialLink);
   } catch (_) {}
 
-  final bloc = LostFoundBloc()..add(const InitializeWorkspace());
+  final bloc = LostFoundBloc(enablePeriodicSyncTimer: supabaseReady)
+    ..add(const InitializeWorkspace());
+  if (initialDeepRoute != null) {
+    bloc.add(NotificationRouteQueued(initialDeepRoute));
+  }
 
   runApp(BlocProvider.value(value: bloc, child: const LostFoundApp()));
 
@@ -184,10 +473,100 @@ Future<void> main() async {
 
   links.uriLinkStream.listen((uri) {
     final route = routeFromUri(uri);
-    if (route != null) {
-      LostFoundApp.router.push(route);
+    if (route != null && !bloc.isClosed) {
+      bloc.add(NotificationRouteQueued(route));
     }
   });
+}
+
+enum PublicationUiSyncBadge {
+  pending('Pendiente de sincronización'),
+  syncing('Sincronizando'),
+  synced('Sincronizado'),
+  recoverableError('Error recuperable'),
+  conflictPaused('Conflicto pendiente'),
+  reconcileRequired('Requiere reconciliación'),
+  localOnly('Solo en este dispositivo');
+
+  const PublicationUiSyncBadge(this.label);
+  final String label;
+}
+
+PublicationUiSyncBadge resolveItemSyncBadge(
+  LostFoundItem item, {
+  SyncOutboxEntry? outboxEntry,
+  required bool isSyncRunning,
+}) {
+  if (isLocalDevProfileOrId(userId: item.ownerId)) {
+    return PublicationUiSyncBadge.localOnly;
+  }
+  if (outboxEntry?.status == SyncOutboxStatus.reconcileRequired ||
+      item.syncStatus == PublicationSyncStatus.reconcileRequired) {
+    return PublicationUiSyncBadge.reconcileRequired;
+  }
+  if (outboxEntry?.status == SyncOutboxStatus.conflictPaused ||
+      item.syncStatus == PublicationSyncStatus.conflict) {
+    return PublicationUiSyncBadge.conflictPaused;
+  }
+  if (isSyncRunning &&
+      (outboxEntry?.isClaimed == true ||
+          outboxEntry?.status == SyncOutboxStatus.pending)) {
+    return PublicationUiSyncBadge.syncing;
+  }
+  if (outboxEntry?.status == SyncOutboxStatus.retryWait ||
+      outboxEntry?.status == SyncOutboxStatus.failedPermanent ||
+      item.syncStatus == PublicationSyncStatus.error) {
+    return PublicationUiSyncBadge.recoverableError;
+  }
+  if (outboxEntry != null ||
+      item.syncStatus == PublicationSyncStatus.pending ||
+      item.pendingRemotePhotoPath != null) {
+    return PublicationUiSyncBadge.pending;
+  }
+  return PublicationUiSyncBadge.synced;
+}
+
+String friendlySyncErrorMessage(SyncOutboxEntry? entry) {
+  final raw = (entry?.lastError ?? '').trim();
+  final lower = raw.toLowerCase();
+  if (raw.isEmpty) {
+    return 'Esperando reconexión para completar la sincronización.';
+  }
+  if (lower.contains('tombstone_terminal') ||
+      lower.contains('conflict_deleted') ||
+      lower.contains('eliminada remotamente')) {
+    return 'Esta publicación ya fue eliminada en el servidor y no puede reactivarse.';
+  }
+  if (lower.contains('conflict_missing')) {
+    return 'La publicación aún no existe o fue retirada en el servidor.';
+  }
+  if (lower.contains('conflict_max_rebases_exceeded') ||
+      lower.contains('reconcile_conflict_detected') ||
+      lower.contains('conflict_version')) {
+    return 'La publicación cambió en otro dispositivo mientras trabajabas sin conexión.';
+  }
+  if (lower.contains('expired_cooperative_window_14d') ||
+      lower.contains('expired_mutation') ||
+      lower.contains('clock_skew_rejected')) {
+    return 'La sincronización necesita verificar el estado actual en el servidor antes de continuar.';
+  }
+  if (lower.contains('5 mb') ||
+      lower.contains('jpeg') ||
+      lower.contains('png') ||
+      lower.contains('webp')) {
+    return 'La fotografía no cumple los requisitos de formato (JPEG, PNG o WEBP) o supera 5 MB.';
+  }
+  if (lower.contains('socket') ||
+      lower.contains('timeout') ||
+      lower.contains('network') ||
+      lower.contains('conexión') ||
+      lower.contains('red transitorio')) {
+    return 'Sin conexión estable. Tus cambios locales siguen guardados y se reintentarán automáticamente.';
+  }
+  if (lower.contains('sesión') || lower.contains('unauthenticated')) {
+    return 'Inicia sesión con Google para reanudar la sincronización con el servidor.';
+  }
+  return 'No se pudo completar el envío automático. Puedes verificar o reintentar cuando tengas conexión.';
 }
 
 sealed class LostFoundEvent {
@@ -241,6 +620,7 @@ class EditOwnPublication extends LostFoundEvent {
     required this.location,
     required this.eventDate,
     this.rawPhotoPath,
+    this.removePhoto = false,
   });
 
   final LostFoundItem original;
@@ -250,6 +630,7 @@ class EditOwnPublication extends LostFoundEvent {
   final String location;
   final DateTime eventDate;
   final String? rawPhotoPath;
+  final bool removePhoto;
 }
 
 class ChangePublicationStatus extends LostFoundEvent {
@@ -272,32 +653,140 @@ class RefreshUserActivity extends LostFoundEvent {
   const RefreshUserActivity();
 }
 
+class SyncPublicationsRequested extends LostFoundEvent {
+  const SyncPublicationsRequested({this.trigger = SyncTrigger.manual});
+  final SyncTrigger trigger;
+}
+
+class AppLifecycleResumed extends LostFoundEvent {
+  const AppLifecycleResumed();
+}
+
+class RetryPublicationSyncRequested extends LostFoundEvent {
+  const RetryPublicationSyncRequested(this.publicationId);
+  final String publicationId;
+}
+
+class ResolvePublicationConflictRequested extends LostFoundEvent {
+  const ResolvePublicationConflictRequested({
+    required this.publicationId,
+    required this.strategy,
+  });
+
+  final String publicationId;
+  final ExpiredReconciliationStrategy strategy;
+}
+
+class SyncFcmDeviceRequested extends LostFoundEvent {
+  const SyncFcmDeviceRequested({required this.token, this.previousToken});
+  final String token;
+  final String? previousToken;
+}
+
+class NotificationRouteQueued extends LostFoundEvent {
+  const NotificationRouteQueued(this.route);
+  final String route;
+}
+
+class NotificationRouteConsumed extends LostFoundEvent {
+  const NotificationRouteConsumed();
+}
+
+class _ExternalAuthStateChanged extends LostFoundEvent {
+  const _ExternalAuthStateChanged(this.event);
+  final AuthLifecycleEvent event;
+}
+
+class _SyncExecutionFinished extends LostFoundEvent {
+  const _SyncExecutionFinished({
+    required this.succeeded,
+    this.syncErrorBanner,
+    this.clearErrorBanner = false,
+    this.syncedAtUtc,
+  });
+
+  final bool succeeded;
+  final String? syncErrorBanner;
+  final bool clearErrorBanner;
+  final DateTime? syncedAtUtc;
+}
+
 class LostFoundState {
   const LostFoundState({
     this.loading = false,
+    this.isSyncing = false,
     this.currentUser,
     this.items = const [],
     this.filter = const PublicationFilter(),
     this.matches = const [],
     this.threads = const [],
     this.notifications = const [],
+    this.outboxByPublicationId = const {},
+    this.pendingCleanupCount = 0,
+    this.lastSyncedAt,
+    this.syncErrorBanner,
     this.feedbackMessage,
+    this.pendingNotificationRoute,
   });
 
   final bool loading;
+  final bool isSyncing;
   final UserProfile? currentUser;
   final List<LostFoundItem> items;
   final PublicationFilter filter;
   final List<PotentialMatch> matches;
   final List<DirectThread> threads;
   final List<AppNotificationEvent> notifications;
+  final Map<String, SyncOutboxEntry> outboxByPublicationId;
+  final int pendingCleanupCount;
+  final DateTime? lastSyncedAt;
+  final String? syncErrorBanner;
   final String? feedbackMessage;
+  final String? pendingNotificationRoute;
+
+  bool get canNavigatePendingRoute {
+    final route = pendingNotificationRoute;
+    if (route == null || loading) return false;
+    if (route.startsWith('/chat/')) return currentUser != null;
+    return true;
+  }
 
   int get unreadNotificationsCount =>
       notifications.where((n) => !n.read).length;
 
+  int get pendingSyncCount => outboxByPublicationId.values
+      .where(
+        (e) =>
+            e.status == SyncOutboxStatus.pending ||
+            e.status == SyncOutboxStatus.retryWait,
+      )
+      .length;
+
+  int get conflictCount => outboxByPublicationId.values
+      .where((e) => e.status == SyncOutboxStatus.conflictPaused)
+      .length;
+
+  int get reconcileRequiredCount => outboxByPublicationId.values
+      .where((e) => e.status == SyncOutboxStatus.reconcileRequired)
+      .length;
+
+  int get recoverableErrorCount => outboxByPublicationId.values
+      .where(
+        (e) =>
+            e.status == SyncOutboxStatus.retryWait ||
+            e.status == SyncOutboxStatus.failedPermanent,
+      )
+      .length;
+
+  PublicationUiSyncBadge badgeFor(LostFoundItem item) => resolveItemSyncBadge(
+    item,
+    outboxEntry: outboxByPublicationId[item.id],
+    isSyncRunning: isSyncing,
+  );
+
   LostFoundState copyWith({
     bool? loading,
+    bool? isSyncing,
     UserProfile? currentUser,
     bool clearUser = false,
     List<LostFoundItem>? items,
@@ -305,28 +794,70 @@ class LostFoundState {
     List<PotentialMatch>? matches,
     List<DirectThread>? threads,
     List<AppNotificationEvent>? notifications,
+    Map<String, SyncOutboxEntry>? outboxByPublicationId,
+    int? pendingCleanupCount,
+    DateTime? lastSyncedAt,
+    String? syncErrorBanner,
+    bool clearSyncErrorBanner = false,
     String? feedbackMessage,
     bool clearFeedback = false,
+    String? pendingNotificationRoute,
+    bool clearPendingNotificationRoute = false,
   }) {
     return LostFoundState(
       loading: loading ?? this.loading,
+      isSyncing: isSyncing ?? this.isSyncing,
       currentUser: clearUser ? null : (currentUser ?? this.currentUser),
       items: items ?? this.items,
       filter: filter ?? this.filter,
       matches: matches ?? this.matches,
       threads: threads ?? this.threads,
       notifications: notifications ?? this.notifications,
+      outboxByPublicationId:
+          outboxByPublicationId ?? this.outboxByPublicationId,
+      pendingCleanupCount: pendingCleanupCount ?? this.pendingCleanupCount,
+      lastSyncedAt: lastSyncedAt ?? this.lastSyncedAt,
+      syncErrorBanner: clearSyncErrorBanner
+          ? null
+          : (syncErrorBanner ?? this.syncErrorBanner),
       feedbackMessage: clearFeedback
           ? null
           : (feedbackMessage ?? this.feedbackMessage),
+      pendingNotificationRoute: clearPendingNotificationRoute
+          ? null
+          : (pendingNotificationRoute ?? this.pendingNotificationRoute),
     );
   }
 }
 
 class LostFoundBloc extends Bloc<LostFoundEvent, LostFoundState> {
-  LostFoundBloc({LostFoundStore? store})
-    : _store = store ?? LostFoundStore.instance,
-      super(const LostFoundState()) {
+  LostFoundBloc({
+    LostFoundStore? store,
+    AuthSessionGateway? authGateway,
+    FcmDeviceRegistryGateway? deviceRegistryGateway,
+    PublicationSyncGateway? publicationSyncGateway,
+    PublicationSyncCoordinator? syncCoordinator,
+    PublicationPhotoService? photoService,
+    bool enablePeriodicSyncTimer = false,
+    this.enableAutoRetryTimer = true,
+  }) : _store = store ?? LostFoundStore.instance,
+       _authGateway = authGateway ?? const SupabaseAuthSessionGateway(),
+       _deviceRegistryGateway =
+           deviceRegistryGateway ?? const SupabaseFcmDeviceRegistryGateway(),
+       _publicationSyncGateway =
+           publicationSyncGateway ??
+           SupabasePublicationSyncGateway(isReadyProvider: () => supabaseReady),
+       super(const LostFoundState()) {
+    _syncCoordinator =
+        syncCoordinator ??
+        PublicationSyncCoordinator(
+          store: _store,
+          gateway: _publicationSyncGateway,
+        );
+    _photoService =
+        photoService ??
+        PublicationPhotoService(gateway: _publicationSyncGateway);
+
     on<InitializeWorkspace>(_onInitialize);
     on<SignInGoogleRequested>(_onSignInGoogle);
     on<SignInLocalProfileRequested>(_onSignInLocal);
@@ -338,47 +869,441 @@ class LostFoundBloc extends Bloc<LostFoundEvent, LostFoundState> {
     on<UpdateFilter>(
       (e, emit) => emit(state.copyWith(filter: e.filter, clearFeedback: true)),
     );
-    on<RefreshUserActivity>((_, emit) => _reloadAll(emit));
+    on<RefreshUserActivity>((_, emit) async {
+      if (!_workspaceInitialized) return;
+      if (_pendingRemoteDeviceSync &&
+          isRemoteSyncEligibleUser(state.currentUser)) {
+        await _syncFcmDeviceForUser(state.currentUser);
+      }
+      await _reloadAll(emit);
+    });
+    on<SyncPublicationsRequested>(_onSyncPublicationsRequested);
+    on<AppLifecycleResumed>(_onAppLifecycleResumed);
+    on<RetryPublicationSyncRequested>(_onRetryPublicationSync);
+    on<ResolvePublicationConflictRequested>(_onResolvePublicationConflict);
+    on<_SyncExecutionFinished>(_onSyncExecutionFinished);
+    on<SyncFcmDeviceRequested>(_onSyncFcmDevice);
+    on<NotificationRouteQueued>(_onNotificationRouteQueued);
+    on<NotificationRouteConsumed>(
+      (_, emit) => emit(state.copyWith(clearPendingNotificationRoute: true)),
+    );
+    on<_ExternalAuthStateChanged>(_onExternalAuthStateChanged);
+
+    _authSub = _authGateway.onAuthStateChange.listen((event) {
+      if (!isClosed) {
+        add(_ExternalAuthStateChanged(event));
+      }
+    });
+
+    if (enablePeriodicSyncTimer) {
+      _periodicSyncTimer = Timer.periodic(kPeriodicFullSummaryInterval, (_) {
+        if (!_isClosed &&
+            !isClosed &&
+            _isRemotePublicationSyncActive(state.currentUser)) {
+          add(const SyncPublicationsRequested(trigger: SyncTrigger.periodic));
+        }
+      });
+    }
   }
 
   final LostFoundStore _store;
+  final AuthSessionGateway _authGateway;
+  final FcmDeviceRegistryGateway _deviceRegistryGateway;
+  final PublicationSyncGateway _publicationSyncGateway;
+  late final PublicationSyncCoordinator _syncCoordinator;
+  late final PublicationPhotoService _photoService;
+  final bool enableAutoRetryTimer;
+
+  StreamSubscription<AuthLifecycleEvent>? _authSub;
+  Timer? _retryTimer;
+  Timer? _periodicSyncTimer;
+  bool _isExplicitAuthInProgress = false;
+  bool _pendingRemoteDeviceSync = false;
+  String? _lastSyncedUserId;
+  String? _lastSyncedToken;
+  bool _syncInFlight = false;
+  SyncTrigger? _queuedSyncTrigger;
+  bool _workspaceInitialized = false;
+  bool _isClosed = false;
+
   LostFoundStore get store => _store;
+  PublicationSyncCoordinator get syncCoordinator => _syncCoordinator;
+  PublicationPhotoService get photoService => _photoService;
+
+  bool _isRemotePublicationSyncActive(UserProfile? user) =>
+      isRemotePublicationSyncEligibleProfile(user) &&
+      _publicationSyncGateway.hasActiveSession;
+
+  static int _triggerPriority(SyncTrigger trigger) => switch (trigger) {
+    SyncTrigger.initial => 4,
+    SyncTrigger.appResumed => 3,
+    SyncTrigger.manual => 2,
+    SyncTrigger.periodic => 1,
+  };
+
+  static SyncTrigger _mergeTrigger(SyncTrigger? existing, SyncTrigger next) {
+    if (existing == null) return next;
+    return _triggerPriority(next) >= _triggerPriority(existing)
+        ? next
+        : existing;
+  }
+
+  void _cancelSyncTimers() {
+    _retryTimer?.cancel();
+    _retryTimer = null;
+  }
+
+  @override
+  Future<void> close() async {
+    _isClosed = true;
+    _cancelSyncTimers();
+    _periodicSyncTimer?.cancel();
+    _periodicSyncTimer = null;
+    await _authSub?.cancel();
+    return super.close();
+  }
+
+  void _triggerBackgroundSync(
+    UserProfile? user,
+    SyncTrigger trigger, {
+    Emitter<LostFoundState>? emit,
+  }) {
+    if (_isClosed || isClosed) return;
+    if (!_isRemotePublicationSyncActive(user)) return;
+
+    if (_syncInFlight) {
+      _queuedSyncTrigger = _mergeTrigger(_queuedSyncTrigger, trigger);
+      return;
+    }
+
+    _syncInFlight = true;
+    _cancelSyncTimers();
+    if (emit != null) {
+      emit(state.copyWith(isSyncing: true, clearSyncErrorBanner: true));
+    }
+    unawaited(_runBackgroundSync(user!, trigger));
+  }
+
+  Future<void> _runBackgroundSync(
+    UserProfile profile,
+    SyncTrigger trigger,
+  ) async {
+    try {
+      if (trigger == SyncTrigger.initial || trigger == SyncTrigger.appResumed) {
+        await _syncCoordinator.recoverInterruptedWork();
+      }
+      final summary = await _syncCoordinator.runSyncCycle(
+        activeProfile: profile,
+        trigger: trigger,
+      );
+      String? banner;
+      if (summary.outbox.reconcileRequiredCount > 0) {
+        banner = 'Hay publicaciones que requieren reconciliación antes de poder editarse.';
+      } else if (summary.outbox.conflictPausedCount > 0) {
+        banner = 'Hay conflictos pendientes de revisión entre tu dispositivo y el servidor.';
+      } else if (summary.outbox.failedPermanentCount > 0) {
+        banner = 'Algunas publicaciones no pudieron enviarse automáticamente. Revisa su detalle.';
+      }
+      if (!_isClosed && !isClosed) {
+        add(
+          _SyncExecutionFinished(
+            succeeded: true,
+            syncErrorBanner: banner,
+            clearErrorBanner: banner == null,
+            syncedAtUtc: DateTime.now().toUtc(),
+          ),
+        );
+      }
+    } catch (rawError) {
+      final syncErr = PublicationSyncException.fromError(rawError);
+      final banner = syncErr.isTransient
+          ? 'Sin conexión estable. Tus cambios locales permanecen protegidos para reintento.'
+          : syncErr.kind == PublicationSyncErrorKind.unauthenticated
+          ? 'Inicia sesión nuevamente para sincronizar tus publicaciones.'
+          : 'No se pudo completar la sincronización en este momento.';
+      if (!_isClosed && !isClosed) {
+        add(_SyncExecutionFinished(succeeded: false, syncErrorBanner: banner));
+      }
+    }
+  }
+
+  Future<void> _onSyncPublicationsRequested(
+    SyncPublicationsRequested event,
+    Emitter<LostFoundState> emit,
+  ) async {
+    final user = state.currentUser;
+    if (!isRemotePublicationSyncEligibleProfile(user)) return;
+    if (!_publicationSyncGateway.hasActiveSession) {
+      await _reloadAll(
+        emit,
+        feedback: 'Sin sesión activa en Supabase. Los cambios locales se enviarán al reconectar.',
+      );
+      return;
+    }
+    _triggerBackgroundSync(user, event.trigger, emit: emit);
+  }
+
+  Future<void> _onAppLifecycleResumed(
+    AppLifecycleResumed event,
+    Emitter<LostFoundState> emit,
+  ) async {
+    final user = state.currentUser;
+    if (!isRemotePublicationSyncEligibleProfile(user)) return;
+    await _syncCoordinator.handleSessionChanged(user);
+    if (_publicationSyncGateway.hasActiveSession) {
+      await _syncCoordinator.recoverInterruptedWork();
+      _triggerBackgroundSync(user, SyncTrigger.appResumed, emit: emit);
+    } else {
+      await _reloadAll(emit);
+    }
+  }
+
+  Future<void> _onSyncExecutionFinished(
+    _SyncExecutionFinished event,
+    Emitter<LostFoundState> emit,
+  ) async {
+    _syncInFlight = false;
+    await _reloadAll(
+      emit,
+      isSyncing: false,
+      lastSyncedAt: event.succeeded ? event.syncedAtUtc : state.lastSyncedAt,
+      syncErrorBanner: event.clearErrorBanner ? null : event.syncErrorBanner,
+      clearSyncErrorBanner: event.clearErrorBanner,
+    );
+
+    if (_isClosed || isClosed) return;
+
+    final queued = _queuedSyncTrigger;
+    _queuedSyncTrigger = null;
+    if (queued != null && _isRemotePublicationSyncActive(state.currentUser)) {
+      _triggerBackgroundSync(state.currentUser, queued, emit: emit);
+      return;
+    }
+
+    if (enableAutoRetryTimer &&
+        _isRemotePublicationSyncActive(state.currentUser)) {
+      _scheduleRetryTimerIfNeeded();
+    }
+  }
+
+  void _scheduleRetryTimerIfNeeded() {
+    _cancelSyncTimers();
+    DateTime? earliestRetry;
+    for (final entry in state.outboxByPublicationId.values) {
+      if (entry.status == SyncOutboxStatus.retryWait &&
+          entry.nextRetryAt != null) {
+        if (earliestRetry == null ||
+            entry.nextRetryAt!.isBefore(earliestRetry)) {
+          earliestRetry = entry.nextRetryAt;
+        }
+      }
+    }
+    if (earliestRetry == null) return;
+    final nowCalibrated = _syncCoordinator.clockCalibrator
+        .estimatedServerNowUtc();
+    var delay = earliestRetry.difference(nowCalibrated);
+    if (delay < const Duration(milliseconds: 200)) {
+      delay = const Duration(milliseconds: 200);
+    } else if (delay > const Duration(minutes: 5)) {
+      delay = const Duration(minutes: 5);
+    }
+    _retryTimer = Timer(delay, () {
+      if (!_isClosed &&
+          !isClosed &&
+          _isRemotePublicationSyncActive(state.currentUser)) {
+        add(const SyncPublicationsRequested(trigger: SyncTrigger.manual));
+      }
+    });
+  }
+
+  Future<void> _onRetryPublicationSync(
+    RetryPublicationSyncRequested event,
+    Emitter<LostFoundState> emit,
+  ) async {
+    final reset = await _store.resetOutboxEntryForManualRetry(
+      publicationId: event.publicationId,
+    );
+    await _reloadAll(
+      emit,
+      feedback: reset ? 'Reintento programado.' : 'Esta publicación requiere resolución manual antes de reintentarse.',
+    );
+    if (reset) {
+      _triggerBackgroundSync(state.currentUser, SyncTrigger.manual, emit: emit);
+    }
+  }
+
+  Future<void> _onResolvePublicationConflict(
+    ResolvePublicationConflictRequested event,
+    Emitter<LostFoundState> emit,
+  ) async {
+    final user = state.currentUser;
+    if (!isRemotePublicationSyncEligibleProfile(user) ||
+        !_publicationSyncGateway.hasActiveSession) {
+      emit(
+        state.copyWith(
+          feedbackMessage: 'Necesitas conexión e iniciar sesión con Google para resolver este conflicto.',
+        ),
+      );
+      return;
+    }
+
+    final entry = await _store.getOutboxEntry(entityId: event.publicationId);
+    if (entry == null) {
+      await _reloadAll(
+        emit,
+        feedback: 'La publicación ya se encuentra sincronizada.',
+      );
+      return;
+    }
+
+    emit(state.copyWith(loading: true, clearFeedback: true));
+    try {
+      final ExpiredReconciliationResult result;
+      if (entry.status == SyncOutboxStatus.reconcileRequired) {
+        result = await _syncCoordinator.reconcileExpiredPublication(
+          event.publicationId,
+          strategy: event.strategy,
+          activeProfile: user,
+        );
+      } else {
+        result = await _syncCoordinator.resolveConflictPausedPublication(
+          event.publicationId,
+          strategy: event.strategy,
+          activeProfile: user,
+        );
+      }
+
+      final msg = switch (result.outcome) {
+        ExpiredReconciliationOutcome.alreadyAppliedOnServer =>
+          'Tu cambio ya figuraba aplicado en el servidor. Estado actualizado.',
+        ExpiredReconciliationOutcome.adoptedServerState =>
+          'Se aplicó la versión confirmada del servidor.',
+        ExpiredReconciliationOutcome.reissuedWithNewMutationId =>
+          'Cambios locales listos para reenviarse sobre la revisión actual.',
+        ExpiredReconciliationOutcome.pausedOnConflict => 'La publicación ya fue eliminada en el servidor o presenta otro cambio concurrente; solo puedes adoptar el estado del servidor.',
+      };
+
+      await _reloadAll(emit, feedback: msg);
+      if (result.outcome ==
+          ExpiredReconciliationOutcome.reissuedWithNewMutationId) {
+        _triggerBackgroundSync(user, SyncTrigger.manual, emit: emit);
+      }
+    } catch (rawError) {
+      final syncErr = PublicationSyncException.fromError(rawError);
+      await _reloadAll(
+        emit,
+        feedback: syncErr.isTransient
+            ? 'No se pudo contactar al servidor para resolver el conflicto. Intenta más tarde.'
+            : 'No se pudo completar la reconciliación en este momento.',
+      );
+    }
+  }
+
+  Future<void> _syncFcmDeviceForUser(
+    UserProfile? user, {
+    String? tokenOverride,
+    String? previousToken,
+  }) async {
+    if (!isRemoteSyncEligibleUser(user)) return;
+    final resolvedToken = (tokenOverride != null && tokenOverride.isNotEmpty)
+        ? tokenOverride
+        : (fcmDeviceToken != null && fcmDeviceToken!.isNotEmpty)
+        ? fcmDeviceToken
+        : await _store.getFcmToken(user!.id);
+    if (resolvedToken == null || resolvedToken.isEmpty) return;
+
+    if (!_deviceRegistryGateway.canSync) {
+      _pendingRemoteDeviceSync = true;
+      return;
+    }
+
+    final effectivePrevious =
+        (previousToken != null &&
+            previousToken.isNotEmpty &&
+            previousToken != resolvedToken)
+        ? previousToken
+        : (_lastSyncedUserId == user!.id &&
+              _lastSyncedToken != null &&
+              _lastSyncedToken != resolvedToken)
+        ? _lastSyncedToken
+        : null;
+
+    if (!_pendingRemoteDeviceSync &&
+        _lastSyncedUserId == user!.id &&
+        _lastSyncedToken == resolvedToken &&
+        effectivePrevious == null) {
+      return;
+    }
+
+    try {
+      await _deviceRegistryGateway.registerDevice(
+        token: resolvedToken,
+        platform: currentDevicePlatform(),
+        previousToken: effectivePrevious,
+      );
+      _pendingRemoteDeviceSync = false;
+      _lastSyncedUserId = user!.id;
+      _lastSyncedToken = resolvedToken;
+      debugPrint(
+        '[FCM] Dispositivo sincronizado remotamente (longitud=${resolvedToken.length}).',
+      );
+    } catch (e) {
+      _pendingRemoteDeviceSync = true;
+      debugPrint(
+        '[FCM] Error no bloqueante al sincronizar dispositivo (${e.runtimeType}).',
+      );
+    }
+  }
+
+  Future<void> _onSyncFcmDevice(
+    SyncFcmDeviceRequested event,
+    Emitter<LostFoundState> emit,
+  ) async {
+    await _syncFcmDeviceForUser(
+      state.currentUser,
+      tokenOverride: event.token,
+      previousToken: event.previousToken,
+    );
+  }
 
   Future<void> _onInitialize(
     InitializeWorkspace event,
     Emitter<LostFoundState> emit,
   ) async {
     emit(state.copyWith(loading: true, clearFeedback: true));
-    UserProfile? restored;
-    if (supabaseReady && Supabase.instance.client.auth.currentUser != null) {
-      final supaUser = Supabase.instance.client.auth.currentUser!;
-      final meta = supaUser.userMetadata ?? const {};
-      restored = UserProfile(
-        id: supaUser.id,
-        name: (meta['full_name'] ?? meta['name'] ?? supaUser.email ?? 'Usuario')
-            .toString(),
-        email: supaUser.email ?? '',
-        photoUrl: meta['avatar_url']?.toString(),
-        authSource: 'google_oauth',
-        createdAt: DateTime.now(),
-      );
+    UserProfile? restored = _authGateway.currentUser;
+    if (restored != null) {
       await _store.saveActiveProfile(restored);
     } else {
       restored = await _store.getActiveProfile();
     }
 
+    await _syncCoordinator.handleSessionChanged(restored);
+    await _syncPhotoCachesForSession(restored, forceClearDisk: false);
+
+    String? previousToken;
     if (restored != null && fcmDeviceToken != null) {
+      previousToken = await _store.getFcmToken(restored.id);
       await _store.saveFcmToken(restored.id, fcmDeviceToken!);
     }
 
     await _reloadAll(emit, overrideUser: restored);
+    _workspaceInitialized = true;
+    if (restored != null && isRemoteSyncEligibleUser(restored)) {
+      await _syncFcmDeviceForUser(restored, previousToken: previousToken);
+    }
+    if (_isRemotePublicationSyncActive(restored)) {
+      await _syncCoordinator.recoverInterruptedWork();
+      _triggerBackgroundSync(restored, SyncTrigger.initial, emit: emit);
+    }
   }
 
   Future<void> _onSignInGoogle(
     SignInGoogleRequested event,
     Emitter<LostFoundState> emit,
   ) async {
-    if (!supabaseReady || googleWebClientId.isEmpty) {
+    if (state.loading || _isExplicitAuthInProgress) return;
+    if (!_authGateway.isConfigured) {
       emit(
         state.copyWith(
           feedbackMessage: 'Google OAuth real requiere SUPABASE_URL, SUPABASE_ANON_KEY y GOOGLE_WEB_CLIENT_ID. Usa el acceso de desarrollo para pruebas locales.',
@@ -386,37 +1311,21 @@ class LostFoundBloc extends Bloc<LostFoundEvent, LostFoundState> {
       );
       return;
     }
+    _isExplicitAuthInProgress = true;
     emit(state.copyWith(loading: true, clearFeedback: true));
     try {
-      final account = await GoogleSignIn.instance.authenticate();
-      final idToken = account.authentication.idToken;
-      if (idToken == null) {
-        emit(
-          state.copyWith(
-            loading: false,
-            feedbackMessage: 'Google no devolvió un ID token válido.',
-          ),
-        );
-        return;
-      }
-      final authRes = await Supabase.instance.client.auth.signInWithIdToken(
-        provider: OAuthProvider.google,
-        idToken: idToken,
-      );
-      final user = authRes.user;
-      if (user == null) {
-        throw StateError('No se obtuvo sesión de usuario en Supabase.');
-      }
-      final profile = UserProfile(
-        id: user.id,
-        name: account.displayName ?? user.email ?? 'Usuario Google',
-        email: account.email,
-        photoUrl: account.photoUrl,
-        authSource: 'google_oauth',
-        createdAt: DateTime.now(),
-      );
+      final prevUid = state.currentUser?.id.trim().toLowerCase();
+      final profile = await _authGateway.signInWithGoogle();
       await _store.saveActiveProfile(profile);
+      await _syncCoordinator.handleSessionChanged(profile);
+      await _syncPhotoCachesForSession(
+        profile,
+        forceClearDisk:
+            prevUid != null && prevUid != profile.id.trim().toLowerCase(),
+      );
+      String? previousToken;
       if (fcmDeviceToken != null) {
+        previousToken = await _store.getFcmToken(profile.id);
         await _store.saveFcmToken(profile.id, fcmDeviceToken!);
       }
       await _reloadAll(
@@ -424,13 +1333,40 @@ class LostFoundBloc extends Bloc<LostFoundEvent, LostFoundState> {
         overrideUser: profile,
         feedback: 'Sesión iniciada con Google OAuth (${profile.email}).',
       );
-    } catch (e) {
+      await _syncFcmDeviceForUser(profile, previousToken: previousToken);
+      if (_isRemotePublicationSyncActive(profile)) {
+        await _syncCoordinator.recoverInterruptedWork();
+        _triggerBackgroundSync(profile, SyncTrigger.initial, emit: emit);
+      }
+    } on GoogleSignInException catch (e) {
+      if (e.code == GoogleSignInExceptionCode.canceled) {
+        emit(state.copyWith(loading: false, clearFeedback: true));
+      } else {
+        emit(
+          state.copyWith(
+            loading: false,
+            feedbackMessage:
+                'No se pudo completar el inicio de sesión con Google (${e.code.name}). Verifica tu conexión o configuración.',
+          ),
+        );
+      }
+    } on AuthException catch (e) {
       emit(
         state.copyWith(
           loading: false,
-          feedbackMessage: 'Error de autenticación Google OAuth: $e',
+          feedbackMessage:
+              'No se pudo validar la sesión con Supabase: ${e.message}',
         ),
       );
+    } catch (_) {
+      emit(
+        state.copyWith(
+          loading: false,
+          feedbackMessage: 'Error inesperado al iniciar sesión con Google. Inténtalo nuevamente.',
+        ),
+      );
+    } finally {
+      _isExplicitAuthInProgress = false;
     }
   }
 
@@ -459,6 +1395,8 @@ class LostFoundBloc extends Bloc<LostFoundEvent, LostFoundState> {
       createdAt: DateTime.now(),
     );
     await _store.saveActiveProfile(profile);
+    await _syncCoordinator.handleSessionChanged(null);
+    await _syncPhotoCachesForSession(profile, forceClearDisk: true);
     if (fcmDeviceToken != null) {
       await _store.saveFcmToken(profile.id, fcmDeviceToken!);
     }
@@ -473,24 +1411,122 @@ class LostFoundBloc extends Bloc<LostFoundEvent, LostFoundState> {
     SignOutRequested event,
     Emitter<LostFoundState> emit,
   ) async {
+    if (_isExplicitAuthInProgress) return;
+    _isExplicitAuthInProgress = true;
     try {
-      await GoogleSignIn.instance.signOut();
-    } catch (_) {}
-    if (supabaseReady) {
-      try {
-        await Supabase.instance.client.auth.signOut();
-      } catch (_) {}
+      _cancelSyncTimers();
+      _queuedSyncTrigger = null;
+      final signingOutUser = state.currentUser;
+      if (isRemoteSyncEligibleUser(signingOutUser) &&
+          _deviceRegistryGateway.canSync) {
+        final tokenToDeactivate =
+            (fcmDeviceToken != null && fcmDeviceToken!.isNotEmpty)
+            ? fcmDeviceToken
+            : await _store.getFcmToken(signingOutUser!.id);
+        if (tokenToDeactivate != null && tokenToDeactivate.isNotEmpty) {
+          try {
+            await _deviceRegistryGateway.deactivateDevice(
+              token: tokenToDeactivate,
+            );
+            debugPrint(
+              '[FCM] Dispositivo desactivado remotamente al cerrar sesión.',
+            );
+          } catch (e) {
+            debugPrint(
+              '[FCM] Error no bloqueante al desactivar dispositivo (${e.runtimeType}).',
+            );
+          }
+        }
+      }
+      _pendingRemoteDeviceSync = false;
+      _lastSyncedUserId = null;
+      _lastSyncedToken = null;
+      await _authGateway.signOut();
+      await _store.clearActiveSession();
+      await _syncCoordinator.handleSessionChanged(null);
+      await _syncPhotoCachesForSession(null, forceClearDisk: true);
+      final items = _visibleItemsForUser(await _store.list(), null);
+      final outboxMap = await _loadOutboxForItems(items, null);
+      emit(
+        LostFoundState(
+          items: items,
+          matches: findPotentialMatches(items),
+          filter: state.filter,
+          outboxByPublicationId: outboxMap,
+          feedbackMessage: 'Sesión cerrada.',
+          pendingNotificationRoute: null,
+        ),
+      );
+    } finally {
+      _isExplicitAuthInProgress = false;
     }
-    await _store.clearActiveSession();
-    final items = await _store.list();
-    emit(
-      LostFoundState(
-        items: items,
-        matches: findPotentialMatches(items),
-        filter: state.filter,
-        feedbackMessage: 'Sesión cerrada.',
-      ),
-    );
+  }
+
+  Future<void> _onExternalAuthStateChanged(
+    _ExternalAuthStateChanged wrapper,
+    Emitter<LostFoundState> emit,
+  ) async {
+    if (_isExplicitAuthInProgress) return;
+    final event = wrapper.event;
+    switch (event.type) {
+      case AuthLifecycleType.signedOut:
+        _cancelSyncTimers();
+        _queuedSyncTrigger = null;
+        _pendingRemoteDeviceSync = false;
+        _lastSyncedUserId = null;
+        _lastSyncedToken = null;
+        await _syncCoordinator.handleSessionChanged(null);
+        await _syncPhotoCachesForSession(null, forceClearDisk: true);
+        if (state.currentUser?.authSource == 'google_oauth') {
+          await _store.clearActiveSession();
+          final items = _visibleItemsForUser(await _store.list(), null);
+          final outboxMap = await _loadOutboxForItems(items, null);
+          emit(
+            LostFoundState(
+              items: items,
+              matches: findPotentialMatches(items),
+              filter: state.filter,
+              outboxByPublicationId: outboxMap,
+              feedbackMessage: 'Tu sesión de Google expiró o se cerró. Inicia sesión nuevamente.',
+              pendingNotificationRoute: null,
+            ),
+          );
+        }
+      case AuthLifecycleType.signedIn:
+        final user = event.user;
+        if (user == null || state.currentUser?.id == user.id) return;
+        final prevUid = state.currentUser?.id.trim().toLowerCase();
+        await _store.saveActiveProfile(user);
+        await _syncCoordinator.handleSessionChanged(user);
+        await _syncPhotoCachesForSession(
+          user,
+          forceClearDisk:
+              prevUid != null && prevUid != user.id.trim().toLowerCase(),
+        );
+        String? previousToken;
+        if (fcmDeviceToken != null) {
+          previousToken = await _store.getFcmToken(user.id);
+          await _store.saveFcmToken(user.id, fcmDeviceToken!);
+        }
+        await _reloadAll(emit, overrideUser: user);
+        await _syncFcmDeviceForUser(user, previousToken: previousToken);
+        if (_isRemotePublicationSyncActive(user)) {
+          await _syncCoordinator.recoverInterruptedWork();
+          _triggerBackgroundSync(user, SyncTrigger.initial, emit: emit);
+        }
+    }
+  }
+
+  void _onNotificationRouteQueued(
+    NotificationRouteQueued event,
+    Emitter<LostFoundState> emit,
+  ) {
+    final route = event.route.trim();
+    if (!route.startsWith('/publication/') && !route.startsWith('/chat/')) {
+      return;
+    }
+    if (state.pendingNotificationRoute == route) return;
+    emit(state.copyWith(pendingNotificationRoute: route));
   }
 
   Future<void> _onSaveNew(
@@ -506,13 +1542,42 @@ class LostFoundBloc extends Bloc<LostFoundEvent, LostFoundState> {
       );
       return;
     }
+    final isRemoteEligible = isRemotePublicationSyncEligibleProfile(user);
     emit(state.copyWith(loading: true, clearFeedback: true));
+
+    final itemId = const Uuid().v4();
     String? persistedPhoto;
+    String? pendingRemotePhoto;
+
     if (event.rawPhotoPath != null && event.rawPhotoPath!.isNotEmpty) {
-      persistedPhoto = await _store.persistPhotoFile(event.rawPhotoPath!);
+      if (isRemoteEligible) {
+        final validation = await _store.validatePhotoFile(event.rawPhotoPath!);
+        if (!validation.isValid || validation.format == null) {
+          emit(
+            state.copyWith(
+              loading: false,
+              feedbackMessage:
+                  validation.errorMessage ??
+                  'La fotografía seleccionada no es válida.',
+            ),
+          );
+          return;
+        }
+        persistedPhoto = await _store.persistPhotoFile(event.rawPhotoPath!);
+        pendingRemotePhoto = generateCanonicalStoragePhotoPath(
+          ownerId: user.id,
+          publicationId: itemId,
+          photoId: const Uuid().v4(),
+          format: validation.format!,
+        );
+      } else {
+        persistedPhoto = await _store.persistPhotoFile(event.rawPhotoPath!);
+      }
     }
+
+    final now = DateTime.now();
     final item = LostFoundItem(
-      id: const Uuid().v4(),
+      id: itemId,
       ownerId: user.id,
       ownerName: user.name,
       ownerEmail: user.email,
@@ -522,12 +1587,31 @@ class LostFoundBloc extends Bloc<LostFoundEvent, LostFoundState> {
       category: event.category.trim(),
       location: event.location.trim(),
       eventDate: event.eventDate,
-      createdAt: DateTime.now(),
+      createdAt: now,
+      updatedAt: now,
       status: PublicationStatus.pending,
-      photoPath: persistedPhoto,
+      localPhotoPath: persistedPhoto,
+      pendingRemotePhotoPath: pendingRemotePhoto,
+      syncStatus: PublicationSyncStatus.pending,
+      localRevision: 1,
+      baseServerRevision: 0,
     );
     await _store.save(item);
+    if (isRemoteEligible) {
+      await _store.enqueueSyncOutbox(
+        entityId: item.id,
+        ownerId: user.id,
+        ownerAuthSource: user.authSource,
+        operation: SyncOutboxOperation.upsert,
+        payload: item.toSyncPayloadMap(),
+        localRevision: item.localRevision,
+        baseServerRevision: item.baseServerRevision,
+      );
+    }
     await _reloadAll(emit, feedback: 'Publicación registrada correctamente.');
+    if (isRemoteEligible) {
+      _triggerBackgroundSync(user, SyncTrigger.manual, emit: emit);
+    }
   }
 
   Future<void> _onEditOwn(
@@ -536,25 +1620,88 @@ class LostFoundBloc extends Bloc<LostFoundEvent, LostFoundState> {
   ) async {
     final user = state.currentUser;
     if (user == null) return;
+    final isRemoteEligible = isRemotePublicationSyncEligibleProfile(user);
     try {
-      String? photo = event.original.photoPath;
-      if (event.rawPhotoPath != null &&
-          event.rawPhotoPath != event.original.photoPath) {
-        photo = await _store.persistPhotoFile(event.rawPhotoPath!);
+      String? nextLocalPhoto = event.original.localPhotoPath;
+      String? nextPendingRemote = event.original.pendingRemotePhotoPath;
+      var clearLocalPhoto = false;
+      var clearPendingRemote = false;
+      var clearRemotePhotoIntent = false;
+
+      if (event.removePhoto) {
+        clearLocalPhoto = true;
+        clearPendingRemote = true;
+        nextLocalPhoto = null;
+        nextPendingRemote = null;
+        clearRemotePhotoIntent = event.original.remotePhotoPath != null;
+      } else if (event.rawPhotoPath != null &&
+          event.rawPhotoPath!.isNotEmpty &&
+          event.rawPhotoPath != event.original.localPhotoPath) {
+        if (isRemoteEligible) {
+          final validation = await _store.validatePhotoFile(
+            event.rawPhotoPath!,
+          );
+          if (!validation.isValid || validation.format == null) {
+            emit(
+              state.copyWith(
+                feedbackMessage:
+                    validation.errorMessage ??
+                    'La fotografía seleccionada no es válida.',
+              ),
+            );
+            return;
+          }
+          nextLocalPhoto = await _store.persistPhotoFile(event.rawPhotoPath!);
+          nextPendingRemote = generateCanonicalStoragePhotoPath(
+            ownerId: user.id,
+            publicationId: event.original.id,
+            photoId: const Uuid().v4(),
+            format: validation.format!,
+          );
+        } else {
+          nextLocalPhoto = await _store.persistPhotoFile(event.rawPhotoPath!);
+        }
       }
+
       final updated = event.original.copyWith(
         name: event.name.trim(),
         description: event.description.trim(),
         category: event.category.trim(),
         location: event.location.trim(),
         eventDate: event.eventDate,
-        photoPath: photo,
+        localPhotoPath: nextLocalPhoto,
+        clearPhotoPath: clearLocalPhoto,
+        pendingRemotePhotoPath: nextPendingRemote,
+        clearPendingRemotePhotoPath: clearPendingRemote,
       );
       await _store.updateOwnedPublication(
         updated: updated,
         actorUserId: user.id,
       );
+
+      if (isRemoteEligible) {
+        final saved = await _store.getPublicationById(event.original.id);
+        if (saved != null) {
+          final payload = saved.toSyncPayloadMap();
+          if (clearRemotePhotoIntent) {
+            payload['clear_remote_photo'] = true;
+          }
+          await _store.enqueueSyncOutbox(
+            entityId: saved.id,
+            ownerId: user.id,
+            ownerAuthSource: user.authSource,
+            operation: SyncOutboxOperation.upsert,
+            payload: payload,
+            localRevision: saved.localRevision,
+            baseServerRevision: saved.baseServerRevision,
+          );
+        }
+      }
+
       await _reloadAll(emit, feedback: 'Publicación actualizada.');
+      if (isRemoteEligible) {
+        _triggerBackgroundSync(user, SyncTrigger.manual, emit: emit);
+      }
     } catch (e) {
       emit(state.copyWith(feedbackMessage: e.toString()));
     }
@@ -566,16 +1713,41 @@ class LostFoundBloc extends Bloc<LostFoundEvent, LostFoundState> {
   ) async {
     final user = state.currentUser;
     if (user == null) return;
+    final isRemoteEligible = isRemotePublicationSyncEligibleProfile(user);
     try {
       await _store.updateStatus(
         id: event.id,
         status: event.status,
         actorUserId: user.id,
       );
+      if (isRemoteEligible) {
+        final existingOutbox = await _store.getOutboxEntry(entityId: event.id);
+        final saved = await _store.getPublicationById(event.id);
+        if (saved != null) {
+          final payload = saved.toSyncPayloadMap();
+          if (existingOutbox?.decodedPayload['clear_remote_photo'] == true &&
+              saved.remotePhotoPath != null &&
+              saved.pendingRemotePhotoPath == null) {
+            payload['clear_remote_photo'] = true;
+          }
+          await _store.enqueueSyncOutbox(
+            entityId: saved.id,
+            ownerId: user.id,
+            ownerAuthSource: user.authSource,
+            operation: SyncOutboxOperation.upsert,
+            payload: payload,
+            localRevision: saved.localRevision,
+            baseServerRevision: saved.baseServerRevision,
+          );
+        }
+      }
       await _reloadAll(
         emit,
         feedback: 'Estado cambiado a ${event.status.label}.',
       );
+      if (isRemoteEligible) {
+        _triggerBackgroundSync(user, SyncTrigger.manual, emit: emit);
+      }
     } catch (e) {
       emit(state.copyWith(feedbackMessage: e.toString()));
     }
@@ -587,22 +1759,132 @@ class LostFoundBloc extends Bloc<LostFoundEvent, LostFoundState> {
   ) async {
     final user = state.currentUser;
     if (user == null) return;
+    final isRemoteEligible = isRemotePublicationSyncEligibleProfile(user);
     try {
-      await _store.deleteOwned(id: event.id, actorUserId: user.id);
+      var enqueuedRemote = false;
+      if (isRemoteEligible) {
+        enqueuedRemote = await _store.deleteOwnedForRemoteSync(
+          id: event.id,
+          actorUserId: user.id,
+          ownerAuthSource: user.authSource,
+        );
+      } else {
+        await _store.deleteOwned(id: event.id, actorUserId: user.id);
+      }
       await _reloadAll(emit, feedback: 'Publicación eliminada.');
+      if (isRemoteEligible && enqueuedRemote) {
+        _triggerBackgroundSync(user, SyncTrigger.manual, emit: emit);
+      }
     } catch (e) {
       emit(state.copyWith(feedbackMessage: e.toString()));
     }
+  }
+
+  void _clearFlutterImageCache() {
+    try {
+      PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
+    } catch (_) {}
+  }
+
+  Future<void> _syncPhotoCachesForSession(
+    UserProfile? nextUser, {
+    required bool forceClearDisk,
+  }) async {
+    _photoService.clearForSessionChange(nextUser?.id);
+    final nextNorm = (nextUser == null || nextUser.id.trim().isEmpty)
+        ? null
+        : nextUser.id.trim().toLowerCase();
+    final lastOwner = await _store.getPhotoCacheOwnerId();
+    final shouldClearDisk =
+        forceClearDisk || (lastOwner != null && lastOwner != nextNorm);
+    if (shouldClearDisk) {
+      await _photoService.clearDiskCache();
+      await _store.pruneSyncedLocalPhotosForSessionChange();
+      _clearFlutterImageCache();
+    }
+    if (nextNorm == null) {
+      if (lastOwner != null) {
+        await _store.clearPhotoCacheOwnerId();
+      }
+    } else if (lastOwner != nextNorm) {
+      await _store.savePhotoCacheOwnerId(nextNorm);
+    }
+  }
+
+  List<LostFoundItem> _visibleItemsForUser(
+    List<LostFoundItem> items,
+    UserProfile? activeUser,
+  ) {
+    final activeId = activeUser?.id.trim().toLowerCase();
+    return items
+        .where(
+          (item) =>
+              item.baseServerRevision > 0 ||
+              isLocalDevProfileOrId(userId: item.ownerId) ||
+              (activeId != null &&
+                  item.ownerId.trim().toLowerCase() == activeId),
+        )
+        .toList(growable: false);
+  }
+
+  Future<Map<String, SyncOutboxEntry>> _loadOutboxForItems(
+    List<LostFoundItem> items,
+    UserProfile? activeUser,
+  ) async {
+    if (activeUser == null) {
+      return const <String, SyncOutboxEntry>{};
+    }
+    final activeId = activeUser.id.trim().toLowerCase();
+    final isRemoteEligibleUser = isRemotePublicationSyncEligibleProfile(
+      activeUser,
+    );
+    final hasOwnRemoteEligibleItems = items.any(
+      (i) =>
+          i.ownerId.trim().toLowerCase() == activeId &&
+          !isLocalDevProfileOrId(userId: i.ownerId) &&
+          isValidUuid(i.id),
+    );
+    if (!isRemoteEligibleUser && !hasOwnRemoteEligibleItems) {
+      return const <String, SyncOutboxEntry>{};
+    }
+    final ownerByPubId = <String, String>{
+      for (final i in items) i.id: i.ownerId.trim().toLowerCase(),
+    };
+    final entries = await _store.listOutboxEntries();
+    return <String, SyncOutboxEntry>{
+      for (final entry in entries)
+        if (entry.entityType == 'publication' &&
+            (ownerByPubId[entry.entityId] ??
+                    (entry.decodedPayload['owner_id'] as String?)
+                        ?.trim()
+                        .toLowerCase()) ==
+                activeId)
+          entry.entityId: entry,
+    };
   }
 
   Future<void> _reloadAll(
     Emitter<LostFoundState> emit, {
     UserProfile? overrideUser,
     String? feedback,
+    bool? isSyncing,
+    DateTime? lastSyncedAt,
+    String? syncErrorBanner,
+    bool clearSyncErrorBanner = false,
   }) async {
     final activeUser = overrideUser ?? state.currentUser;
-    final items = await _store.list();
+    final items = _visibleItemsForUser(await _store.list(), activeUser);
     final matches = await _store.syncMatchNotifications();
+    final isRemoteEligibleUser = isRemotePublicationSyncEligibleProfile(
+      activeUser,
+    );
+    final outboxMap = await _loadOutboxForItems(items, activeUser);
+    final cleanupTasks = isRemoteEligibleUser
+        ? (await _store.listStorageCleanupTasks())
+              .where((t) => t.ownerId == activeUser!.id.trim().toLowerCase())
+              .length
+        : 0;
     final threads = activeUser == null
         ? const <DirectThread>[]
         : await _store.listThreadsForUser(activeUser.id);
@@ -613,13 +1895,21 @@ class LostFoundBloc extends Bloc<LostFoundEvent, LostFoundState> {
     emit(
       LostFoundState(
         loading: false,
-        currentUser: activeUser,
+        isSyncing: isSyncing ?? _syncInFlight,
+        currentUser: overrideUser ?? state.currentUser,
         items: items,
         filter: state.filter,
         matches: matches,
         threads: threads,
         notifications: notifications,
+        outboxByPublicationId: outboxMap,
+        pendingCleanupCount: cleanupTasks,
+        lastSyncedAt: lastSyncedAt ?? state.lastSyncedAt,
+        syncErrorBanner: clearSyncErrorBanner
+            ? null
+            : (syncErrorBanner ?? state.syncErrorBanner),
         feedbackMessage: feedback,
+        pendingNotificationRoute: state.pendingNotificationRoute,
       ),
     );
   }
@@ -667,19 +1957,42 @@ class LostFoundHome extends StatefulWidget {
   State<LostFoundHome> createState() => _LostFoundHomeState();
 }
 
-class _LostFoundHomeState extends State<LostFoundHome> {
+class _LostFoundHomeState extends State<LostFoundHome>
+    with WidgetsBindingObserver {
   int _tabIndex = 0;
+  String? _dispatchedPendingRoute;
 
   @override
   void initState() {
     super.initState();
-    final route = pendingDeepRoute;
-    if (route != null) {
-      pendingDeepRoute = null;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) context.push(route);
-      });
+    WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _consumePendingNotificationRouteIfReady();
+    });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      context.read<LostFoundBloc>().add(const AppLifecycleResumed());
     }
+  }
+
+  void _consumePendingNotificationRouteIfReady() {
+    final bloc = context.read<LostFoundBloc>();
+    final state = bloc.state;
+    if (!state.canNavigatePendingRoute) return;
+    final route = state.pendingNotificationRoute!;
+    if (_dispatchedPendingRoute == route) return;
+    _dispatchedPendingRoute = route;
+    bloc.add(const NotificationRouteConsumed());
+    context.push(route);
   }
 
   Future<void> _openAuthSheet() async {
@@ -705,12 +2018,30 @@ class _LostFoundHomeState extends State<LostFoundHome> {
   @override
   Widget build(BuildContext context) {
     return BlocConsumer<LostFoundBloc, LostFoundState>(
-      listenWhen: (p, c) =>
-          c.feedbackMessage != null && c.feedbackMessage != p.feedbackMessage,
+      listenWhen: (p, c) {
+        final feedbackChanged =
+            c.feedbackMessage != null && c.feedbackMessage != p.feedbackMessage;
+        final routeCleared =
+            p.pendingNotificationRoute != null &&
+            c.pendingNotificationRoute == null;
+        final routeBecameReady =
+            c.canNavigatePendingRoute &&
+            (!p.canNavigatePendingRoute ||
+                c.pendingNotificationRoute != p.pendingNotificationRoute);
+        return feedbackChanged || routeCleared || routeBecameReady;
+      },
       listener: (context, state) {
         if (state.feedbackMessage != null) {
           ScaffoldMessenger.of(context)
               .showSnackBar(SnackBar(content: Text(state.feedbackMessage!)));
+        }
+        if (state.pendingNotificationRoute == null) {
+          _dispatchedPendingRoute = null;
+        }
+        if (state.canNavigatePendingRoute) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _consumePendingNotificationRouteIfReady();
+          });
         }
       },
       builder: (context, state) {
@@ -719,6 +2050,24 @@ class _LostFoundHomeState extends State<LostFoundHome> {
           appBar: AppBar(
             title: const Text('Objetos Perdidos y Encontrados'),
             actions: [
+              if (isRemotePublicationSyncEligibleProfile(user))
+                IconButton(
+                  onPressed: state.isSyncing
+                      ? null
+                      : () => context.read<LostFoundBloc>().add(
+                          const SyncPublicationsRequested(),
+                        ),
+                  tooltip: state.isSyncing
+                      ? 'Sincronizando publicaciones...'
+                      : 'Sincronizar publicaciones',
+                  icon: state.isSyncing
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.sync),
+                ),
               TextButton.icon(
                 onPressed: _openAuthSheet,
                 icon: Icon(
@@ -746,6 +2095,14 @@ class _LostFoundHomeState extends State<LostFoundHome> {
                     style: const TextStyle(fontSize: 11),
                   ),
                 ),
+              if (isRemotePublicationSyncEligibleProfile(user) &&
+                  (state.isSyncing ||
+                      state.pendingSyncCount > 0 ||
+                      state.conflictCount > 0 ||
+                      state.reconcileRequiredCount > 0 ||
+                      state.recoverableErrorCount > 0 ||
+                      state.syncErrorBanner != null))
+                _SyncGlobalBanner(state: state),
               Expanded(
                 child: switch (_tabIndex) {
                   0 => _ExplorePendingTab(
@@ -766,6 +2123,7 @@ class _LostFoundHomeState extends State<LostFoundHome> {
                   _ => _ProfileAndHistoryTab(
                     user: user,
                     allItems: state.items,
+                    state: state,
                     onSignInTap: _openAuthSheet,
                   ),
                 },
@@ -1045,18 +2403,21 @@ class _ExplorePendingTabState extends State<_ExplorePendingTab> {
                   itemBuilder: (context, index) {
                     final item = visible[index];
                     final isMine = item.ownerId == widget.state.currentUser?.id;
+                    final badge = widget.state.badgeFor(item);
+                    final isBlockedForEdit =
+                        badge == PublicationUiSyncBadge.reconcileRequired;
                     return Card(
                       child: ListTile(
                         leading:
-                            item.photoPath != null &&
-                                File(item.photoPath!).existsSync()
+                            (item.localPhotoPath != null ||
+                                item.remotePhotoPath != null)
                             ? ClipRRect(
                                 borderRadius: BorderRadius.circular(6),
-                                child: Image.file(
-                                  File(item.photoPath!),
+                                child: _PublicationPhotoView(
+                                  item: item,
                                   width: 52,
                                   height: 52,
-                                  fit: BoxFit.cover,
+                                  compact: true,
                                 ),
                               )
                             : CircleAvatar(
@@ -1067,19 +2428,33 @@ class _ExplorePendingTabState extends State<_ExplorePendingTab> {
                                 ),
                               ),
                         title: Text(item.name),
-                        subtitle: Text(
-                          '${item.kind.label} · ${item.category}\n'
-                          '${item.location} · ${item.eventDate.toLocal().toString().substring(0, 10)} · Por ${item.ownerName}',
+                        subtitle: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              '${item.kind.label} · ${item.category}\n'
+                              '${item.location} · ${item.eventDate.toLocal().toString().substring(0, 10)} · Por ${item.ownerName}',
+                            ),
+                            if (badge != PublicationUiSyncBadge.localOnly)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 4),
+                                child: _SyncStatusChip(badge: badge),
+                              ),
+                          ],
                         ),
-                        isThreeLine: true,
                         onTap: () => context.push(
                           '/publication/${Uri.encodeComponent(item.id)}',
                         ),
                         trailing: isMine
                             ? IconButton(
                                 icon: const Icon(Icons.edit_outlined),
-                                tooltip: 'Editar mi publicación',
-                                onPressed: () => widget.onEditItem(item),
+                                tooltip: isBlockedForEdit
+                                    ? 'Requiere reconciliación antes de editar'
+                                    : 'Editar mi publicación',
+                                onPressed: isBlockedForEdit
+                                    ? null
+                                    : () => widget.onEditItem(item),
                               )
                             : const Icon(Icons.chevron_right),
                       ),
@@ -1258,22 +2633,59 @@ class _NotificationsTab extends StatelessWidget {
       padding: const EdgeInsets.all(12),
       children: [
         Card(
-          child: ListTile(
-            leading: Icon(
-              firebaseReady
-                  ? Icons.notifications_active
-                  : Icons.notifications_paused_outlined,
-            ),
-            title: Text(
-              firebaseReady
-                  ? 'Firebase Cloud Messaging conectado'
-                  : 'FCM en espera de credenciales de plataforma',
-            ),
-            subtitle: Text(
-              fcmDeviceToken != null && fcmDeviceToken!.isNotEmpty
-                  ? 'Token registrado: ${formatTokenPreview(fcmDeviceToken!)}'
-                  : 'Proporciona google-services.json / FirebaseOptions para recibir push remotos con la app cerrada.',
-            ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: Icon(
+                  firebaseReady
+                      ? Icons.notifications_active
+                      : Icons.notifications_paused_outlined,
+                ),
+                title: Text(
+                  firebaseReady
+                      ? 'Firebase Cloud Messaging conectado'
+                      : 'FCM en espera de credenciales de plataforma',
+                ),
+                subtitle: Text(
+                  fcmDeviceToken != null && fcmDeviceToken!.isNotEmpty
+                      ? 'Token registrado: ${formatTokenPreview(fcmDeviceToken!)}'
+                      : 'Proporciona google-services.json / FirebaseOptions para recibir push remotos con la app cerrada.',
+                ),
+              ),
+              if (kDebugMode)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton.icon(
+                      onPressed: () async {
+                        final token = fcmDeviceToken;
+                        final messenger = ScaffoldMessenger.of(context);
+                        if (token == null || token.isEmpty) {
+                          messenger.showSnackBar(
+                            const SnackBar(
+                              content: Text(
+                                'El token FCM todavía no está disponible.',
+                              ),
+                            ),
+                          );
+                          return;
+                        }
+                        await Clipboard.setData(ClipboardData(text: token));
+                        if (!context.mounted) return;
+                        messenger.showSnackBar(
+                          const SnackBar(
+                            content: Text('Token FCM copiado al portapapeles.'),
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.copy, size: 18),
+                      label: const Text('Copiar token FCM (Debug)'),
+                    ),
+                  ),
+                ),
+            ],
           ),
         ),
         const SizedBox(height: 8),
@@ -1324,11 +2736,13 @@ class _ProfileAndHistoryTab extends StatelessWidget {
   const _ProfileAndHistoryTab({
     required this.user,
     required this.allItems,
+    required this.state,
     required this.onSignInTap,
   });
 
   final UserProfile? user;
   final List<LostFoundItem> allItems;
+  final LostFoundState state;
   final VoidCallback onSignInTap;
 
   @override
@@ -1379,20 +2793,32 @@ class _ProfileAndHistoryTab extends StatelessWidget {
         if (myItems.isEmpty)
           const Text('Aún no has registrado publicaciones con este perfil.')
         else
-          ...myItems.map(
-            (item) => Card(
+          ...myItems.map((item) {
+            final badge = state.badgeFor(item);
+            return Card(
               child: ListTile(
                 title: Text('${item.name} (${item.status.label})'),
-                subtitle: Text(
-                  '${item.kind.label} · Publicado: ${item.createdAt.toString().substring(0, 10)}'
-                  '${item.resolvedAt != null ? " · Resuelto: ${item.resolvedAt!.toString().substring(0, 10)}" : ""}',
+                subtitle: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '${item.kind.label} · Publicado: ${item.createdAt.toString().substring(0, 10)}'
+                      '${item.resolvedAt != null ? " · Resuelto: ${item.resolvedAt!.toString().substring(0, 10)}" : ""}',
+                    ),
+                    if (badge != PublicationUiSyncBadge.localOnly)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: _SyncStatusChip(badge: badge),
+                      ),
+                  ],
                 ),
                 onTap: () => context.push(
                   '/publication/${Uri.encodeComponent(item.id)}',
                 ),
               ),
-            ),
-          ),
+            );
+          }),
         if (resolvedGlobal.isNotEmpty) ...[
           const SizedBox(height: 18),
           Text(
@@ -1440,6 +2866,10 @@ class LostFoundDetailPage extends StatelessWidget {
         }
 
         final isOwner = state.currentUser?.id == item.ownerId;
+        final badge = state.badgeFor(item);
+        final outboxEntry = state.outboxByPublicationId[item.id];
+        final isBlockedForReconcile =
+            badge == PublicationUiSyncBadge.reconcileRequired;
         final relatedMatches =
             state.items
                 .where((c) => c.id != item.id)
@@ -1455,17 +2885,18 @@ class LostFoundDetailPage extends StatelessWidget {
             child: ListView(
               padding: const EdgeInsets.all(18),
               children: [
-                if (item.photoPath != null &&
-                    File(item.photoPath!).existsSync())
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(12),
-                    child: Image.file(
-                      File(item.photoPath!),
-                      height: 220,
-                      fit: BoxFit.cover,
+                if (item.localPhotoPath != null || item.remotePhotoPath != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(12),
+                      child: _PublicationPhotoView(
+                        item: item,
+                        height: 220,
+                        showStatusFeedback: true,
+                      ),
                     ),
                   ),
-                const SizedBox(height: 12),
                 Text(
                   item.name,
                   style: Theme.of(context).textTheme.headlineSmall,
@@ -1478,8 +2909,51 @@ class LostFoundDetailPage extends StatelessWidget {
                     Chip(label: Text('Estado: ${item.status.label}')),
                     Chip(label: Text(item.category)),
                     Chip(label: Text(item.location)),
+                    if (badge != PublicationUiSyncBadge.localOnly)
+                      _SyncStatusChip(badge: badge),
                   ],
                 ),
+                if (badge == PublicationUiSyncBadge.conflictPaused ||
+                    badge == PublicationUiSyncBadge.reconcileRequired) ...[
+                  const SizedBox(height: 12),
+                  _ConflictResolutionCard(
+                    item: item,
+                    outboxEntry: outboxEntry,
+                    badge: badge,
+                  ),
+                ] else if (badge ==
+                    PublicationUiSyncBadge.recoverableError) ...[
+                  const SizedBox(height: 12),
+                  Card(
+                    color: Theme.of(context).colorScheme.errorContainer,
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            friendlySyncErrorMessage(outboxEntry),
+                            style: TextStyle(
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onErrorContainer,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          FilledButton.tonalIcon(
+                            onPressed: state.isSyncing
+                                ? null
+                                : () => context.read<LostFoundBloc>().add(
+                                    RetryPublicationSyncRequested(item.id),
+                                  ),
+                            icon: const Icon(Icons.refresh),
+                            label: const Text('Reintentar sincronización'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 12),
                 Text(item.description),
                 const SizedBox(height: 12),
@@ -1496,33 +2970,39 @@ class LostFoundDetailPage extends StatelessWidget {
                     children: [
                       if (item.status == PublicationStatus.pending) ...[
                         FilledButton.tonalIcon(
-                          onPressed: () => context.read<LostFoundBloc>().add(
-                            ChangePublicationStatus(
-                              item.id,
-                              PublicationStatus.recovered,
-                            ),
-                          ),
+                          onPressed: isBlockedForReconcile
+                              ? null
+                              : () => context.read<LostFoundBloc>().add(
+                                  ChangePublicationStatus(
+                                    item.id,
+                                    PublicationStatus.recovered,
+                                  ),
+                                ),
                           icon: const Icon(Icons.check_circle_outline),
                           label: const Text('Marcar recuperado'),
                         ),
                         FilledButton.tonalIcon(
-                          onPressed: () => context.read<LostFoundBloc>().add(
-                            ChangePublicationStatus(
-                              item.id,
-                              PublicationStatus.delivered,
-                            ),
-                          ),
+                          onPressed: isBlockedForReconcile
+                              ? null
+                              : () => context.read<LostFoundBloc>().add(
+                                  ChangePublicationStatus(
+                                    item.id,
+                                    PublicationStatus.delivered,
+                                  ),
+                                ),
                           icon: const Icon(Icons.handshake_outlined),
                           label: const Text('Marcar entregado'),
                         ),
                       ],
                       OutlinedButton.icon(
-                        onPressed: () {
-                          context.read<LostFoundBloc>().add(
-                            DeleteOwnPublication(item.id),
-                          );
-                          context.pop();
-                        },
+                        onPressed: isBlockedForReconcile
+                            ? null
+                            : () {
+                                context.read<LostFoundBloc>().add(
+                                  DeleteOwnPublication(item.id),
+                                );
+                                context.pop();
+                              },
                         icon: const Icon(
                           Icons.delete_outline,
                           color: Colors.red,
@@ -1743,7 +3223,8 @@ class _PublicationFormDialogState extends State<_PublicationFormDialog> {
       ? widget.existing!.category
       : kPublicationCategories.first;
   late DateTime _eventDate = widget.existing?.eventDate ?? DateTime.now();
-  late String? _photoPath = widget.existing?.photoPath;
+  late String? _photoPath = widget.existing?.localPhotoPath;
+  bool _removePhoto = false;
   String? _photoError;
 
   @override
@@ -1756,13 +3237,23 @@ class _PublicationFormDialogState extends State<_PublicationFormDialog> {
 
   Future<void> _pickPhoto(ImageSource source) async {
     try {
-      final picked = await ImagePicker().pickImage(
-        source: source,
-        imageQuality: 82,
-      );
+      final picked = await ImagePicker().pickImage(source: source);
       if (picked != null && mounted) {
+        final validation = await widget.bloc.store.validatePhotoFile(
+          picked.path,
+        );
+        if (!mounted) return;
+        if (!validation.isValid) {
+          setState(
+            () => _photoError =
+                validation.errorMessage ??
+                'Solo se permiten imágenes JPEG, PNG o WEBP de hasta 5 MB.',
+          );
+          return;
+        }
         setState(() {
           _photoPath = picked.path;
+          _removePhoto = false;
           _photoError = null;
         });
       }
@@ -1818,6 +3309,7 @@ class _PublicationFormDialogState extends State<_PublicationFormDialog> {
               const SizedBox(height: 10),
               DropdownButtonFormField<String>(
                 initialValue: _category,
+                isExpanded: true,
                 decoration: const InputDecoration(
                   labelText: 'Categoría',
                   border: OutlineInputBorder(),
@@ -1891,11 +3383,29 @@ class _PublicationFormDialogState extends State<_PublicationFormDialog> {
                   ),
                 ],
               ),
-              if (_photoPath != null) ...[
+              if (_photoPath != null ||
+                  (!_removePhoto && existing?.remotePhotoPath != null)) ...[
                 const SizedBox(height: 8),
-                Text(
-                  'Fotografía lista para persistir localmente',
-                  style: Theme.of(context).textTheme.bodySmall,
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _photoPath != null
+                            ? 'Fotografía validada (JPEG/PNG/WEBP <= 5 MB)'
+                            : 'Fotografía actual vinculada en el servidor',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: () => setState(() {
+                        _photoPath = null;
+                        _removePhoto = true;
+                        _photoError = null;
+                      }),
+                      icon: const Icon(Icons.delete_outline, size: 18),
+                      label: const Text('Quitar'),
+                    ),
+                  ],
                 ),
               ],
               if (_photoError != null) ...[
@@ -1942,6 +3452,7 @@ class _PublicationFormDialogState extends State<_PublicationFormDialog> {
                   location: _locCtrl.text,
                   eventDate: _eventDate,
                   rawPhotoPath: _photoPath,
+                  removePhoto: _removePhoto,
                 ),
               );
             }
@@ -2141,6 +3652,500 @@ class _DirectThreadChatPageState extends State<DirectThreadChatPage> {
                 ),
               ],
             ),
+    );
+  }
+}
+
+class _SyncGlobalBanner extends StatelessWidget {
+  const _SyncGlobalBanner({required this.state});
+  final LostFoundState state;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final hasUrgent =
+        state.conflictCount > 0 || state.reconcileRequiredCount > 0;
+    final bgColor = hasUrgent
+        ? scheme.errorContainer
+        : scheme.secondaryContainer;
+    final fgColor = hasUrgent
+        ? scheme.onErrorContainer
+        : scheme.onSecondaryContainer;
+
+    final String summaryText;
+    if (state.isSyncing) {
+      summaryText = 'Sincronizando publicaciones y fotografías...';
+    } else if (state.reconcileRequiredCount > 0) {
+      summaryText =
+          '${state.reconcileRequiredCount} publicación(es) requieren reconciliación con el servidor.';
+    } else if (state.conflictCount > 0) {
+      summaryText =
+          '${state.conflictCount} conflicto(s) pendiente(s) de resolución.';
+    } else if (state.syncErrorBanner != null) {
+      summaryText = state.syncErrorBanner!;
+    } else if (state.pendingSyncCount > 0) {
+      summaryText =
+          '${state.pendingSyncCount} publicación(es) pendientes de sincronización.';
+    } else {
+      summaryText = 'Sincronización al día.';
+    }
+
+    return Container(
+      width: double.infinity,
+      color: bgColor,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      child: Row(
+        children: [
+          Icon(
+            state.isSyncing
+                ? Icons.sync
+                : hasUrgent
+                ? Icons.warning_amber_rounded
+                : Icons.cloud_queue,
+            size: 16,
+            color: fgColor,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              summaryText,
+              style: TextStyle(fontSize: 12, color: fgColor),
+            ),
+          ),
+          if (!state.isSyncing)
+            TextButton(
+              onPressed: () => context.read<LostFoundBloc>().add(
+                const SyncPublicationsRequested(),
+              ),
+              child: const Text('Sincronizar'),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SyncStatusChip extends StatelessWidget {
+  const _SyncStatusChip({required this.badge});
+  final PublicationUiSyncBadge badge;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final (IconData icon, Color bg, Color fg) = switch (badge) {
+      PublicationUiSyncBadge.pending => (
+        Icons.schedule,
+        scheme.secondaryContainer,
+        scheme.onSecondaryContainer,
+      ),
+      PublicationUiSyncBadge.syncing => (
+        Icons.sync,
+        scheme.primaryContainer,
+        scheme.onPrimaryContainer,
+      ),
+      PublicationUiSyncBadge.synced => (
+        Icons.cloud_done_outlined,
+        Colors.green.shade50,
+        Colors.green.shade900,
+      ),
+      PublicationUiSyncBadge.recoverableError => (
+        Icons.cloud_off,
+        Colors.orange.shade50,
+        Colors.orange.shade900,
+      ),
+      PublicationUiSyncBadge.conflictPaused => (
+        Icons.merge_type,
+        scheme.errorContainer,
+        scheme.onErrorContainer,
+      ),
+      PublicationUiSyncBadge.reconcileRequired => (
+        Icons.rule_folder_outlined,
+        scheme.errorContainer,
+        scheme.onErrorContainer,
+      ),
+      PublicationUiSyncBadge.localOnly => (
+        Icons.smartphone,
+        scheme.surfaceContainerHighest,
+        scheme.onSurfaceVariant,
+      ),
+    };
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 13, color: fg),
+          const SizedBox(width: 4),
+          Text(
+            badge.label,
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              color: fg,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PublicationPhotoView extends StatefulWidget {
+  const _PublicationPhotoView({
+    required this.item,
+    this.width,
+    this.height,
+    this.compact = false,
+    this.showStatusFeedback = false,
+  });
+
+  final LostFoundItem item;
+  final double? width;
+  final double? height;
+  final bool compact;
+  final bool showStatusFeedback;
+
+  @override
+  State<_PublicationPhotoView> createState() => _PublicationPhotoViewState();
+}
+
+class _PublicationPhotoViewState extends State<_PublicationPhotoView> {
+  Future<ResolvedPhotoResult>? _future;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant _PublicationPhotoView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.item.id != widget.item.id ||
+        oldWidget.item.localPhotoPath != widget.item.localPhotoPath ||
+        oldWidget.item.remotePhotoPath != widget.item.remotePhotoPath ||
+        oldWidget.item.baseServerRevision != widget.item.baseServerRevision) {
+      _load();
+    }
+  }
+
+  void _load() {
+    final photoService = context.read<LostFoundBloc>().photoService;
+    _future = photoService.resolvePhoto(widget.item);
+  }
+
+  void _retry() {
+    setState(() {
+      _load();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<ResolvedPhotoResult>(
+      future: _future,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return SizedBox(
+            width: widget.width,
+            height: widget.height ?? 140,
+            child: const Center(
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+          );
+        }
+        final res =
+            snapshot.data ??
+            const ResolvedPhotoResult(status: ResolvedPhotoStatus.none);
+        if (res.hasRenderableFile && res.file != null) {
+          return Image.file(
+            res.file!,
+            width: widget.width,
+            height: widget.height,
+            fit: BoxFit.cover,
+            errorBuilder: (_, _, _) => _buildFallback(
+              context,
+              icon: Icons.broken_image_outlined,
+              label: 'No se pudo mostrar la fotografía.',
+              allowRetry: true,
+            ),
+          );
+        }
+
+        final (
+          IconData icon,
+          String label,
+          bool allowRetry,
+        ) = switch (res.status) {
+          ResolvedPhotoStatus.offlineUnavailable => (
+            Icons.cloud_off_outlined,
+            res.message ?? 'Fotografía disponible al recuperar conexión.',
+            true,
+          ),
+          ResolvedPhotoStatus.missingRemote => (
+            Icons.image_not_supported_outlined,
+            res.message ?? 'Fotografía no disponible en el servidor.',
+            false,
+          ),
+          ResolvedPhotoStatus.forbidden => (
+            Icons.lock_outline,
+            res.message ?? 'Sin permiso para acceder a esta fotografía.',
+            false,
+          ),
+          ResolvedPhotoStatus.error => (
+            Icons.broken_image_outlined,
+            res.message ?? 'Error al cargar la fotografía.',
+            true,
+          ),
+          ResolvedPhotoStatus.none ||
+          ResolvedPhotoStatus.localFile ||
+          ResolvedPhotoStatus.cachedFile => (
+            Icons.image_outlined,
+            'Sin fotografía',
+            false,
+          ),
+        };
+
+        return _buildFallback(
+          context,
+          icon: icon,
+          label: label,
+          allowRetry: allowRetry,
+        );
+      },
+    );
+  }
+
+  Widget _buildFallback(
+    BuildContext context, {
+    required IconData icon,
+    required String label,
+    required bool allowRetry,
+  }) {
+    final bg = Theme.of(context).colorScheme.surfaceContainerHighest;
+    if (widget.compact) {
+      return Container(
+        width: widget.width ?? 52,
+        height: widget.height ?? 52,
+        color: bg,
+        alignment: Alignment.center,
+        child: Icon(icon, size: 22),
+      );
+    }
+    return Container(
+      width: widget.width ?? double.infinity,
+      height: widget.height ?? 160,
+      color: bg,
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(icon, size: 32),
+          if (widget.showStatusFeedback) ...[
+            const SizedBox(height: 8),
+            Text(
+              label,
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            if (allowRetry) ...[
+              const SizedBox(height: 6),
+              TextButton.icon(
+                onPressed: _retry,
+                icon: const Icon(Icons.refresh, size: 16),
+                label: const Text('Reintentar carga'),
+              ),
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _ConflictResolutionCard extends StatefulWidget {
+  const _ConflictResolutionCard({
+    required this.item,
+    required this.outboxEntry,
+    required this.badge,
+  });
+
+  final LostFoundItem item;
+  final SyncOutboxEntry? outboxEntry;
+  final PublicationUiSyncBadge badge;
+
+  @override
+  State<_ConflictResolutionCard> createState() =>
+      _ConflictResolutionCardState();
+}
+
+class _ConflictResolutionCardState extends State<_ConflictResolutionCard> {
+  RemotePublicationRecord? _remotePreview;
+  bool _loadedPreview = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadRemotePreview();
+  }
+
+  Future<void> _loadRemotePreview() async {
+    try {
+      final remote = await context
+          .read<LostFoundBloc>()
+          .syncCoordinator
+          .fetchRemotePublicationForResolution(widget.item.id);
+      if (mounted) {
+        setState(() {
+          _remotePreview = remote;
+          _loadedPreview = true;
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() => _loadedPreview = true);
+      }
+    }
+  }
+
+  Future<void> _confirmAndDispatch(
+    BuildContext context, {
+    required String title,
+    required String body,
+    required ExpiredReconciliationStrategy strategy,
+  }) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: Text(title),
+        content: Text(body),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogCtx, true),
+            child: const Text('Confirmar'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && context.mounted) {
+      context.read<LostFoundBloc>().add(
+        ResolvePublicationConflictRequested(
+          publicationId: widget.item.id,
+          strategy: strategy,
+        ),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final rawError = (widget.outboxEntry?.lastError ?? '').toLowerCase();
+    final isKnownRemoteDeleted =
+        (_remotePreview != null && _remotePreview!.isDeleted) ||
+        rawError.contains('tombstone_terminal') ||
+        rawError.contains('conflict_deleted') ||
+        rawError.contains('eliminada remotamente');
+    final isReconcile =
+        widget.badge == PublicationUiSyncBadge.reconcileRequired;
+
+    return Card(
+      color: scheme.errorContainer,
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.warning_amber_rounded,
+                  color: scheme.onErrorContainer,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    isReconcile
+                        ? 'Reconciliación obligatoria'
+                        : 'Conflicto de sincronización',
+                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      color: scheme.onErrorContainer,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              friendlySyncErrorMessage(widget.outboxEntry),
+              style: TextStyle(color: scheme.onErrorContainer),
+            ),
+            if (_loadedPreview && _remotePreview != null) ...[
+              const SizedBox(height: 6),
+              Text(
+                _remotePreview!.isDeleted
+                    ? 'Estado en servidor: Publicación eliminada (rev. ${_remotePreview!.serverRevision}).'
+                    : 'Versión en servidor: "${_remotePreview!.name}" · ${_remotePreview!.status.label} (rev. ${_remotePreview!.serverRevision}).',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: scheme.onErrorContainer,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ],
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                if (isReconcile)
+                  FilledButton.tonalIcon(
+                    onPressed: () => context.read<LostFoundBloc>().add(
+                      ResolvePublicationConflictRequested(
+                        publicationId: widget.item.id,
+                        strategy: ExpiredReconciliationStrategy.autoSafe,
+                      ),
+                    ),
+                    icon: const Icon(Icons.sync_problem),
+                    label: const Text('Verificar estado en el servidor'),
+                  ),
+                FilledButton.icon(
+                  onPressed: () => _confirmAndDispatch(
+                    context,
+                    title: 'Adoptar versión del servidor',
+                    body: 'Se aplicará el estado confirmado en el servidor y se descartarán los cambios locales pendientes en este dispositivo. ¿Deseas continuar?',
+                    strategy: ExpiredReconciliationStrategy.adoptServerState,
+                  ),
+                  icon: const Icon(Icons.cloud_download_outlined),
+                  label: const Text('Usar versión del servidor'),
+                ),
+                if (!isKnownRemoteDeleted)
+                  OutlinedButton.icon(
+                    onPressed: () => _confirmAndDispatch(
+                      context,
+                      title: 'Reenviar cambios locales',
+                      body: 'Se enviarán tus cambios locales sobre la revisión actual del servidor. Si la publicación fue eliminada en el servidor, no podrá reactivarse.',
+                      strategy: ExpiredReconciliationStrategy
+                          .reissueLocalOnRemoteBase,
+                    ),
+                    icon: const Icon(Icons.cloud_upload_outlined),
+                    label: const Text('Reenviar mis cambios locales'),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
